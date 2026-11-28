@@ -30,6 +30,7 @@
 | 腳本 | 在哪台 | 做什麼 |
 |---|---|---|
 | `agentwiki/pack-prod.sh` | 建置機 | 打包完整包 / 更新包（`APP_ONLY=1`） |
+| `agentwiki/ragflow-deploy.sh` | 目標機 | `/opt/AgentWiki` 佈局的自動部署（`install` / `check`：sha256、`.env` 放到 `shared/env`、解壓到 `ragflow/`、install.sh、部署紀錄）、`embedding`（改模型後跑 setup-models.sh）、`status`。包外 `dist/` 一份、包內一份。步驟見工作區根目錄 `RAGFLOW_OFFLINE_DEPLOY.md` 3.4、4.7 |
 | `agentwiki/install.sh` | 目標機 | 完整包一鍵安裝：前置檢查、sha256、load.sh、start.sh、setup-models.sh（可重跑） |
 | `agentwiki/load-select.sh` | 目標機 | 掃描 / 選擇 / 確認 / 載入 tar.gz（打包時會複製到 `dist/`） |
 | `load.sh`（包內生成） | 目標機 | 完整包：`docker load` + 呼叫 gen-env.sh |
@@ -59,7 +60,8 @@ RAGFLOW_IMAGE=myrepo/ragflow:rc1 agentwiki/pack-prod.sh
 
 腳本的步驟：
 
-0. 自檢要出貨的腳本：`bash -n`、`.py` 語法、`tests/test_migrate_datasets.py`（`SKIP_TESTS=1` 略過）。
+0. 自檢要出貨的腳本：`bash -n`、`.py` 語法、`tests/test_ragflow_deploy.sh`、`tests/test_migrate_datasets.py`
+   （`SKIP_TESTS=1` 略過）。
    內網機上壞掉的腳本很難修，所以在這裡擋
 1. 先 build 衍生 runner `agentwiki-ragflow-runner:<版本>`（見下方「build runner 缺 native
    library」），再 `docker build` 出 `agentwiki-ragflow:<版本>`（另加 `:latest`）
