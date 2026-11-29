@@ -30,7 +30,7 @@
 | 腳本 | 在哪台 | 做什麼 |
 |---|---|---|
 | `agentwiki/pack-prod.sh` | 建置機 | 打包完整包 / 更新包（`APP_ONLY=1`） |
-| `agentwiki/ragflow-deploy.sh` | 目標機 | `/opt/AgentWiki` 佈局的自動部署（`install` / `check`：sha256、`.env` 放到 `shared/env`、解壓到 `ragflow/`、install.sh、部署紀錄）、`embedding`（改模型後跑 setup-models.sh）、`status`。包外 `dist/` 一份、包內一份。步驟見工作區根目錄 `RAGFLOW_OFFLINE_DEPLOY.md` 3.4、4.7 |
+| `agentwiki/ragflow-deploy.sh` | 目標機 | `/opt/AgentWiki` 佈局的自動部署（`install` / `check`：sha256、`.env` 放到 `shared/env`、解壓到 `ragflow/`、install.sh、部署紀錄）、`embedding`（改模型後跑 setup-models.sh）、`upload-limit`（單檔上傳上限）、`status`。包外 `dist/` 一份、包內一份。步驟見工作區根目錄 `RAGFLOW_OFFLINE_DEPLOY.md` 3.4、4.7 |
 | `agentwiki/install.sh` | 目標機 | 完整包一鍵安裝：前置檢查、sha256、load.sh、start.sh、setup-models.sh（可重跑） |
 | `agentwiki/load-select.sh` | 目標機 | 掃描 / 選擇 / 確認 / 載入 tar.gz（打包時會複製到 `dist/`） |
 | `load.sh`（包內生成） | 目標機 | 完整包：`docker load` + 呼叫 gen-env.sh |
