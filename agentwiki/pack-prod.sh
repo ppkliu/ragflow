@@ -262,7 +262,7 @@ LOAD
 | docker/ | 官方 compose、設定範本（\`.env.example\`）、entrypoint 等部署檔 |
 | agentwiki.env.example | 建立 \`docker/.env\` 時套用：compose project 名稱、host 埠號、帳密欄位 |
 | image.env | 本次 app image 標籤（RAGFLOW_IMAGE） |
-| ragflow-deploy.sh | 正式機自動部署（\`install\` / \`check\`，/opt/AgentWiki 佈局）與修改 embedding（\`embedding\`）、\`status\` |
+| ragflow-deploy.sh | 正式機自動部署（\`install\` / \`check\`，/opt/AgentWiki 佈局）與修改 embedding（\`embedding\`）、單檔上傳上限（\`upload-limit\`）、\`status\` |
 | install.sh | 一鍵安裝：前置檢查 → sha256 → load.sh → start.sh → setup-models.sh（\`--check\` 只檢查） |
 | load.sh | 載入 image + 呼叫 gen-env.sh 備妥 \`docker/.env\` |
 | gen-env.sh | 建立 \`docker/.env\` 並自動產生帳密（\`--show\` 查看、\`--dry-run\` 預覽） |

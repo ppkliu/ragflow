@@ -7,6 +7,7 @@
 #   check      只做檢查，列出 install 會做什麼，不改任何東西
 #   embedding  修改已部署的 RAGFlow 用的 embedding（寫進 .env 再跑 setup-models.sh）
 #   status     列出部署目錄、.env、容器狀態
+#   upload-limit  看或修改知識庫單檔上傳上限（MAX_DOCUMENT_UPLOAD_SIZE，預設 128 MiB），寫進 .env 後重建 API 容器
 #
 # install / check 參數：
 #   --bundle <tar.gz>        預設：腳本所在目錄唯一的 ragflow-prod-*.tar.gz（不含更新包）
@@ -23,11 +24,17 @@
 #
 # embedding 參數：--url、--model（至少給一個）、--key、--max-tokens、--dir <部署目錄>、-y
 #
+# upload-limit 參數：--size <大小>（位元組，或 512M、1G 這種，以 1024 為單位；不給 = 只顯示現況）、
+#   --no-restart（只改 .env，不重建容器）、--dir <部署目錄>、-y
+#   上傳總量上限（MAX_MULTIPART_CONTENT_LENGTH）不夠放這個檔案時一起調大；改之前 .env 備份成 <.env>.bak-<時間>
+#
 # 例：
 #   ./ragflow-deploy.sh check   --env-file int_ragflow.env
 #   ./ragflow-deploy.sh install --env-file int_ragflow.env --public-host 10.1.2.3
 #   /opt/AgentWiki/ragflow/ragflow-prod-v1.0.0/ragflow-deploy.sh embedding \
 #       --url http://<embedding主機>:<埠>/v1 --model BAAI/bge-m3
+#   /opt/AgentWiki/ragflow/ragflow-prod-v1.0.0/ragflow-deploy.sh upload-limit              # 看現況
+#   /opt/AgentWiki/ragflow/ragflow-prod-v1.0.0/ragflow-deploy.sh upload-limit --size 512M  # 改成 512 MiB
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
@@ -51,11 +58,12 @@ confirm(){ [ "$ASSUME_YES" = "1" ] && return 0; [ -t 0 ] || die "非互動模式
   printf '%s [y/N] ' "$1"; read -r a; case "$a" in y|Y|yes|YES) return 0 ;; *) echo "取消"; exit 1 ;; esac; }
 
 CMD="${1:-}"; [ $# -gt 0 ] && shift
-case "$CMD" in install|check|embedding|status) ;; -h|--help|"") sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) die "不認得的子指令：$CMD（install / check / embedding / status）" ;; esac
+case "$CMD" in install|check|embedding|status|upload-limit) ;;
+  -h|--help|"") sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) die "不認得的子指令：$CMD（install / check / embedding / status / upload-limit）" ;; esac
 
 ROOT=/opt/AgentWiki; BUNDLE_TGZ=""; ENV_SRC=""; KEEP_SECRETS=0; REINSTALL=0; ASSUME_YES=0
-EMB_URL=""; EMB_MODEL=""; EMB_KEY=""; EMB_MAXTOK=""; PUBLIC_HOST=""; DIR=""
+EMB_URL=""; EMB_MODEL=""; EMB_KEY=""; EMB_MAXTOK=""; PUBLIC_HOST=""; DIR=""; SIZE=""; NO_RESTART=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --bundle) BUNDLE_TGZ="${2:?}"; shift ;;
@@ -69,6 +77,8 @@ while [ $# -gt 0 ]; do
     --reinstall) REINSTALL=1 ;;
     --root) ROOT="${2:?}"; shift ;;
     --dir) DIR="${2:?}"; shift ;;
+    --size) SIZE="${2:?}"; shift ;;
+    --no-restart) NO_RESTART=1 ;;
     -y) ASSUME_YES=1 ;;
     *) die "不認得的參數：$1（--help 看用法）" ;;
   esac
@@ -134,6 +144,111 @@ if [ "$CMD" = "embedding" ]; then
     ylw "模型換了：新的 dataset 才會用「$EMB_MODEL」，已經建立、已經切好的 dataset 仍是舊模型。"
     ylw "kb-stack 的 RAGFLOW_EMBEDDING_MODEL 要改成上面印出的新值，並重建 kb-stack 容器（docker compose up -d）。"
   fi
+  exit 0
+fi
+
+# ======================================================================== upload-limit
+# 1.0 的 Go API 讀三個環境變數（internal/common/http.go）。只認十進位位元組；空的、不是數字、<=0 一律用預設。
+#   MAX_DOCUMENT_UPLOAD_SIZE      知識庫單檔上限，預設 128 MiB。超過時回 code 500「file exceeds the maximum allowed size」
+#   MAX_MULTIPART_CONTENT_LENGTH  整個上傳請求的上限，預設 1 GiB；沒設時看舊名 MAX_CONTENT_LENGTH
+# 0.26 沒有單檔上限，所以 0.26 收得下的附件，鏡像到 1.0 可能被這道擋掉。
+# 映像內 nginx 的 client_max_body_size 是 1024M，只管 Web（SVR_WEB_HTTP_PORT）；kb-stack 直連 API 埠（SVR_HTTP_PORT），不經過 nginx。
+UL_DEF_DOC=$((128 << 20)); UL_DEF_MP=$((1 << 30)); UL_NGINX=$((1024 << 20)); UL_OVERHEAD=$((16 << 20))
+mib(){ awk -v b="$1" 'BEGIN{ if (b % 1048576 == 0) printf "%d MiB", b / 1048576; else printf "%.1f MiB", b / 1048576 }'; }
+# 跟 Go 端一樣的判讀：正整數才算數，否則用預設
+eff_bytes(){ case "$1" in ''|*[!0-9]*) echo "$2" ;; *) if [ "$1" -gt 0 ] 2>/dev/null; then echo "$1"; else echo "$2"; fi ;; esac; }
+parse_size(){  # 512M / 1G / 1.5G 不收（要整數）/ 536870912
+  local s n u; s="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"
+  [[ "$s" =~ ^([0-9]+)(B|K|KB|KIB|M|MB|MIB|G|GB|GIB)?$ ]] || return 1
+  n="${BASH_REMATCH[1]}"; u="${BASH_REMATCH[2]}"
+  case "$u" in K*) n=$((n << 10)) ;; M*) n=$((n << 20)) ;; G*) n=$((n << 30)) ;; esac
+  [ "$n" -gt 0 ] || return 1; echo "$n"
+}
+
+if [ "$CMD" = "upload-limit" ]; then
+  D="$(find_deploy_dir)"; E="$D/docker/.env"
+  [ -f "$E" ] || die "$E 不存在"
+  RAW_DOC="$(getv "$E" MAX_DOCUMENT_UPLOAD_SIZE)"; RAW_MP="$(getv "$E" MAX_MULTIPART_CONTENT_LENGTH)"
+  RAW_CL="$(getv "$E" MAX_CONTENT_LENGTH)"
+  CUR_DOC="$(eff_bytes "$RAW_DOC" "$UL_DEF_DOC")"; CUR_MP="$(eff_bytes "${RAW_MP:-$RAW_CL}" "$UL_DEF_MP")"
+  P="$(getv "$E" COMPOSE_PROJECT_NAME)"; P="${P:-ragflow-v100}"
+  DEV="$(getv "$E" DEVICE)"; case "$DEV" in ''|*'$'*) DEV=cpu ;; esac
+  SVC="ragflow-$DEV"
+  COMPOSE=(docker compose -p "$P" --env-file .env -f docker-compose.yml)
+  running_doc(){ (cd "$D/docker" && "${COMPOSE[@]}" exec -T "$SVC" printenv MAX_DOCUMENT_UPLOAD_SIZE 2>/dev/null) | tr -d '\r' || true; }
+  src(){ [ -n "$1" ] && echo "（.env：$1）" || echo "（預設）"; }
+
+  bold "==> 上傳大小限制：$D"
+  echo "  .env : $(readlink -f "$E")"
+  echo "  單檔上限   MAX_DOCUMENT_UPLOAD_SIZE      : $(mib "$CUR_DOC") $(src "$RAW_DOC")"
+  echo "  請求總上限 MAX_MULTIPART_CONTENT_LENGTH  : $(mib "$CUR_MP") $(src "${RAW_MP:-${RAW_CL:+$RAW_CL，舊名 MAX_CONTENT_LENGTH}}")"
+  echo "  Web nginx  client_max_body_size         : 1024 MiB（映像內建，只影響網頁上傳）"
+  RUN_DOC="$(running_doc)"
+  if [ -n "$RUN_DOC" ]; then echo "  容器 $SVC 目前讀到的單檔上限 : $(mib "$(eff_bytes "$RUN_DOC" "$UL_DEF_DOC")")"
+  else echo "  容器 $SVC 目前讀到的單檔上限 : 沒有設定（預設 128 MiB）或容器沒在跑"; fi
+
+  if [ -z "$SIZE" ]; then
+    echo; echo "要修改：$0 upload-limit --size 512M"
+    exit 0
+  fi
+
+  NEW_DOC="$(parse_size "$SIZE")" || die "--size 看不懂：$SIZE（例：536870912、512M、1G；要整數）"
+  NEW_MP=""
+  if [ "$CUR_MP" -lt $((NEW_DOC + UL_OVERHEAD)) ]; then NEW_MP=$((NEW_DOC + UL_OVERHEAD)); fi
+  echo
+  bold "==> 計畫"
+  echo "  單檔上限   : $(mib "$CUR_DOC") → $(mib "$NEW_DOC")（MAX_DOCUMENT_UPLOAD_SIZE=$NEW_DOC）"
+  if [ -n "$NEW_MP" ]; then
+    echo "  請求總上限 : $(mib "$CUR_MP") → $(mib "$NEW_MP")（要比單檔上限多一點放表單欄位，MAX_MULTIPART_CONTENT_LENGTH=$NEW_MP）"
+  else echo "  請求總上限 : $(mib "$CUR_MP")，夠放，不改"; fi
+  [ "$NEW_DOC" -lt "$CUR_DOC" ] && ylw "  ⚠ 這是調小：已經在 1.0 的文件不受影響，之後超過新上限的檔案會被拒收"
+  if [ "${NEW_MP:-$CUR_MP}" -gt "$UL_NGINX" ]; then
+    ylw "  ⚠ 超過映像內 nginx 的 1024M：從網頁上傳超過 1 GiB 的檔案仍會被 nginx 擋（413）。"
+    ylw "    kb-stack 直連 API 埠不受影響；網頁也要放寬時，見 docs/faq.mdx 關於 client_max_body_size 的說明"
+  fi
+  [ "$NEW_DOC" -ge $((512 << 20)) ] && ylw "  ⚠ 很大的檔案（尤其是 xlsx）在 1.0 解析很慢、很吃記憶體，可能跑很久或最後解析失敗"
+
+  CHANGE=1
+  if [ "$RAW_DOC" = "$NEW_DOC" ] && [ -z "$NEW_MP" ]; then
+    CHANGE=0; grn "  .env 已經是這個值，不用改"
+  fi
+  NEED_RESTART=0
+  if [ "$NO_RESTART" = 0 ]; then
+    if [ "$CHANGE" = 1 ] || [ "$RUN_DOC" != "$NEW_DOC" ]; then NEED_RESTART=1; fi
+  fi
+  if [ "$CHANGE" = 0 ] && [ "$NEED_RESTART" = 0 ]; then
+    [ "$NO_RESTART" = 1 ] || grn "容器也已經是這個值，什麼都不用做"
+    exit 0
+  fi
+  if [ "$NEED_RESTART" = 1 ]; then
+    echo "  重建容器   : $SVC（project $P；只重建這一個，資料庫、ES、MinIO 不動）"
+    ylw "  ⚠ 重建約一兩分鐘，期間 API 與網頁連不上；正在解析的文件會中斷，建議在沒有人上傳、鏡像回填沒在跑時做"
+  fi
+
+  if [ "$CHANGE" = 1 ]; then
+    confirm "寫進 $(readlink -f "$E")$( [ "$NEED_RESTART" = 1 ] && echo " 並重建 $SVC")？"
+    REAL="$(readlink -f "$E")"; BK="$REAL.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$REAL" "$BK"
+    set_kv "$E" MAX_DOCUMENT_UPLOAD_SIZE "$NEW_DOC"
+    [ -n "$NEW_MP" ] && set_kv "$E" MAX_MULTIPART_CONTENT_LENGTH "$NEW_MP"
+    grn "  ✓ 已寫入（備份：$BK）"
+  else
+    confirm "重建 $SVC 讓容器讀到 .env 的值？"
+  fi
+
+  if [ "$NEED_RESTART" = 1 ]; then
+    bold "==> 重建 $SVC（env_file 只在建立容器時讀，docker restart 不會生效）"
+    (cd "$D/docker" && "${COMPOSE[@]}" up -d --no-deps "$SVC")
+    GOT=""
+    for _ in 1 2 3 4 5 6; do GOT="$(running_doc)"; [ "$GOT" = "$NEW_DOC" ] && break; sleep "${UL_POLL_SEC:-5}"; done
+    if [ "$GOT" = "$NEW_DOC" ]; then grn "  ✓ 容器讀到的單檔上限：$(mib "$GOT")"
+    else ylw "  ⚠ 還讀不到新值（讀到「${GOT:-無}」）：等容器起來後再跑一次 $0 upload-limit 確認"; fi
+  else
+    ylw "沒有重建容器（--no-restart）：要生效請在 $D/docker 執行 docker compose -p $P --env-file .env -f docker-compose.yml up -d --no-deps $SVC"
+  fi
+  echo
+  echo "之前被擋下的附件（kb-stack 那邊是「失敗已停」）不會自己重送，到 kb-stack 目錄執行："
+  echo "  ./scripts/ragflow-migrate.sh mirror backfill --reset [--space <slug>]"
   exit 0
 fi
 
