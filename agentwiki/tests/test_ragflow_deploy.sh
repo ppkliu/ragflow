@@ -15,6 +15,7 @@ cat > "$WORK/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >> "$FAKE_LOG"
 if [ "$1 $2" = "volume ls" ]; then [ -n "${FAKE_VOLS:-}" ] && printf '%s\n' $FAKE_VOLS; fi
+case " $* " in *" printenv "*) [ -f "${FAKE_PRINTENV:-/nonexistent}" ] && cat "$FAKE_PRINTENV" ;; esac
 exit 0
 EOF
 cat > "$WORK/bin/curl" <<'EOF'
@@ -144,6 +145,45 @@ grep -q '沒有列出「new-model」' <<<"$OUT" && grep -q 'RAGFLOW_EMBEDDING_MO
 echo "10) 連不到 embedding 服務只警告，不擋"
 fresh t10; export FAKE_CURL=fail; run install --env-file "$ENVSRC" -y
 [ "$RC" = 0 ] && grep -q '連不到' <<<"$OUT" && ok "只警告" || ng "curl fail" "$OUT"
+
+echo "11) upload-limit：不給 --size 只顯示，不改 .env、不碰容器"
+fresh t11; run install --env-file "$ENVSRC" -y; S="$(STORE_OF)"; before="$(cat "$S")"; : > "$FAKE_LOG"
+run upload-limit
+[ "$RC" = 0 ] && [ "$(cat "$S")" = "$before" ] && grep -q '128 MiB （預設）' <<<"$OUT" && grep -q '1024 MiB （預設）' <<<"$OUT" \
+  && ! grep -q ' up -d' "$FAKE_LOG" && ok "顯示預設值、零修改" || ng "只顯示" "$OUT"
+
+echo "12) upload-limit --size 512M：寫單檔上限、總上限不夠才調、備份、只重建 API 容器並確認"
+export FAKE_PRINTENV="$WORK/printenv-t11"; echo 536870912 > "$FAKE_PRINTENV"; export UL_POLL_SEC=0
+run upload-limit --size 512M -y
+[ "$RC" = 0 ] && grep -qx 'MAX_DOCUMENT_UPLOAD_SIZE=536870912' "$S" && ! grep -q '^MAX_MULTIPART_CONTENT_LENGTH=' "$S" \
+  && ok "寫入 512 MiB，1 GiB 總上限夠放不改" || ng "512M" "$OUT $(cat "$S")"
+[ -L "$ROOT/ragflow/ragflow-prod-v9.9.9/docker/.env" ] && [ "$(stat -c %a "$S")" = 600 ] && ok "symlink 與 600 保留" || ng "symlink/權限"
+BK="$(ls "$S".bak-* 2>/dev/null | head -1)"
+[ -n "$BK" ] && [ "$(cat "$BK")" = "$before" ] && [ "$(stat -c %a "$BK")" = 600 ] && ok "改之前的 .env 備份（600）" || ng "備份" "$(ls "$ROOT/shared/env")"
+grep -q 'compose -p ragflow-v100 --env-file .env -f docker-compose.yml up -d --no-deps ragflow-cpu' "$FAKE_LOG" \
+  && ok "只重建 ragflow-cpu" || ng "重建" "$(cat "$FAKE_LOG")"
+grep -q '✓ 容器讀到的單檔上限：512 MiB' <<<"$OUT" && grep -q 'mirror backfill --reset' <<<"$OUT" \
+  && ok "確認容器讀到新值、提示重送" || ng "確認" "$OUT"
+
+echo "13) upload-limit 同一個值、容器也是：什麼都不做"
+: > "$FAKE_LOG"; n="$(ls "$S".bak-* | wc -l)"
+run upload-limit --size 536870912 -y
+[ "$RC" = 0 ] && grep -q '什麼都不用做' <<<"$OUT" && ! grep -q ' up -d' "$FAKE_LOG" && [ "$(ls "$S".bak-* | wc -l)" = "$n" ] \
+  && ok "不寫、不重建、不再備份" || ng "冪等" "$OUT"
+
+echo "14) upload-limit --size 2G：總上限一起調大、警告 nginx；--no-restart 不碰容器"
+: > "$FAKE_LOG"; run upload-limit --size 2G --no-restart -y
+[ "$RC" = 0 ] && grep -qx 'MAX_DOCUMENT_UPLOAD_SIZE=2147483648' "$S" && grep -qx 'MAX_MULTIPART_CONTENT_LENGTH=2164260864' "$S" \
+  && ok "總上限 = 單檔 + 16 MiB" || ng "2G" "$OUT $(cat "$S")"
+grep -q '1024M' <<<"$OUT" && ! grep -q ' up -d' "$FAKE_LOG" && grep -q 'up -d --no-deps ragflow-cpu' <<<"$OUT" \
+  && ok "nginx 警告、沒重建、印出手動指令" || ng "no-restart" "$OUT"
+
+echo "15) upload-limit 舊名 MAX_CONTENT_LENGTH 也算數；看不懂的大小拒絕"
+fresh t15; run install --env-file "$ENVSRC" -y; S="$(STORE_OF)"; echo 'MAX_CONTENT_LENGTH=209715200' >> "$S"
+run upload-limit --size 512M --no-restart -y
+grep -qx 'MAX_MULTIPART_CONTENT_LENGTH=553648128' "$S" && ok "舊名 200 MiB 不夠 → 調到 528 MiB" || ng "舊名" "$OUT"
+before="$(cat "$S")"; run upload-limit --size 1.5G -y
+[ "$RC" != 0 ] && grep -q '看不懂' <<<"$OUT" && [ "$(cat "$S")" = "$before" ] && ok "1.5G 拒絕、不改" || ng "拒絕" "$OUT"
 
 echo
 echo "通過 $PASS，失敗 $FAILN"
