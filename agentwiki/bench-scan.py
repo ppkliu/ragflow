@@ -334,24 +334,60 @@ def pct(values, q):
     return v[lo] + (v[hi] - v[lo]) * (k - lo)
 
 
+TEMP_PREFIXES = ("kbbench_", "kbstack_")
+
+
 def pick_space(d0, d1, wanted):
-    """→ (舊版 dataset, 1.0 dataset 或 None, 說明)。"""
+    """→ (舊版 dataset, 1.0 dataset 或 None, 說明)。
+
+    先找 kb-stack 的 space_*；兩版都沒有共同的 space_* 時，退一步找兩版都有的其他 dataset
+    （例如用 migrate-datasets.py 搬過去的），都不比暫用的 kbbench_* / kbstack_*。"""
     by1 = {d["name"]: d for d in d1}
-    spaces = [d for d in d0 if str(d.get("name", "")).startswith("space_")]
+    docs = lambda d: num(d, "document_count", "doc_num")  # noqa: E731
+    size = lambda d: (docs(d), num(d, "chunk_count", "chunk_num"))  # noqa: E731
     if wanted:
-        name = wanted if wanted.startswith("space_") else f"space_{wanted}"
-        hit = [d for d in spaces if d["name"] == name]
-        if not hit:
-            raise SystemExit(f"舊版沒有 dataset {name}")
-        return hit[0], by1.get(name), "指定"
-    size = lambda d: (num(d, "document_count", "doc_num"), num(d, "chunk_count", "chunk_num"))  # noqa: E731
-    both = [d for d in spaces if d["name"] in by1 and num(d, "document_count", "doc_num") > 0
-            and num(by1[d["name"]], "document_count", "doc_num") > 0]
+        for name in (wanted, f"space_{wanted}"):
+            hit = [d for d in d0 if d.get("name") == name]
+            if hit:
+                return hit[0], by1.get(name), "指定"
+        raise SystemExit(f"舊版沒有 dataset {wanted}（也沒有 space_{wanted}）")
+    spaces = [d for d in d0 if str(d.get("name", "")).startswith("space_")]
+    both = [d for d in spaces if d["name"] in by1 and docs(d) > 0 and docs(by1[d["name"]]) > 0]
     if both:
         best = max(both, key=size)
-        return best, by1[best["name"]], f"兩版都有的 {len(both)} 個空間裡附件最多的"
+        return best, by1[best["name"]], f"兩版都有的 {len(both)} 個 kb-stack 空間裡附件最多的"
+    others = [d for d in d0 if d.get("name") in by1 and not str(d.get("name", "")).startswith(TEMP_PREFIXES)
+              and docs(d) > 0 and docs(by1[d["name"]]) > 0]
+    if others:
+        best = max(others, key=size)
+        return best, by1[best["name"]], ("兩版沒有共同的 kb-stack 空間（space_*），改用兩版都有的 "
+                                         f"{len(others)} 個 dataset 裡文件最多的")
     best = max(spaces, key=size, default=None)
     return best, None, "1.0 還沒有任何空間的資料"
+
+
+def explain_nothing(d0, d1, ver0, ver1):
+    """一個可比的 dataset 都沒有：把兩邊這把 key 看得到什麼印出來，讓人判斷是 key 的帳號不對還是真的沒資料。"""
+    def show(label, ds):
+        rows = sorted(ds, key=lambda d: -num(d, "document_count", "doc_num"))
+        print(f"  {label}這把 key 看得到 {len(rows)} 個 dataset" + ("：" if rows else "（空的）"), file=sys.stderr)
+        for d in rows[:15]:
+            print(f"    {d.get('name', '')[:50]:50} {num(d, 'document_count', 'doc_num'):>6} 份", file=sys.stderr)
+        if len(rows) > 15:
+            print(f"    …另外 {len(rows) - 15} 個", file=sys.stderr)
+    print("找不到兩版都有文件的 dataset，沒有東西可以比。", file=sys.stderr)
+    show(f"舊版 {ver0} ", d0)
+    show(f"1.0 {ver1} ", d1)
+    print("""
+  怎麼判斷：
+  - 舊版看不到 space_*：kb-stack 建的 dataset 只有「kb-stack 用的那把 key 的帳號」看得到。
+    確認設定檔的 V0_KEY 就是 kb-stack 容器裡的 RAGFLOW_API_KEY，而且 kb-stack 接的是這台：
+      docker exec <kb-worker-light 容器> printenv KB_DEEP_PARSE_BACKEND RAGFLOW_BASE_URL RAGFLOW_API_KEY
+    KB_DEEP_PARSE_BACKEND 不是 ragflow、或 RAGFLOW_BASE_URL 指向別台，這台舊版就不會有 kb-stack 的空間。
+  - 舊版有 space_*、1.0 沒有：還沒讓 kb-stack 用 1.0 解析過（ragflow-migrate.sh switch + pilot，
+    或開 RAGFLOW_MIRROR_BASE_URL 鏡像），或 1.0 的 key 不是 kb-stack 建 dataset 的那個帳號。
+  - 要比其他程式的 dataset：--space <dataset 名稱>（兩版都要有同名的）。
+  - 不想等 kb-stack：放測試檔到 BENCH_FILES，改用 bench-compare.sh run。""", file=sys.stderr)
 
 
 def gen_questions(api0, ds0, docs, n):
@@ -400,11 +436,14 @@ def cmd_space(args):
     d0 = all_pages(api0, "/api/v1/datasets", "列舊版 dataset")
     d1 = all_pages(api1, "/api/v1/datasets", "列 1.0 dataset")
     ds0, ds1, why = pick_space(d0, d1, args.space)
-    if not ds0:
-        print("舊版沒有任何 kb-stack 的空間（space_*）", file=sys.stderr)
+    if not ds0 or (not ds1 and not args.space and not str(ds0.get("name", "")).startswith("space_")):
+        explain_nothing(d0, d1, ver0, ver1)
         return 3
-    slug = ds0["name"][len("space_"):]
-    log(f"空間 {ds0['name']}（{why}）：舊版 {num(ds0, 'document_count', 'doc_num')} 份")
+    slug = ds0["name"][len("space_"):] if ds0["name"].startswith("space_") else ds0["name"]
+    log(f"比對 {ds0['name']}（{why}）：舊版 {num(ds0, 'document_count', 'doc_num')} 份")
+    if not ds1 and not ds0["name"].startswith("space_"):
+        print(f"1.0 沒有 {ds0['name']}：先用 migrate-datasets.py 搬過去，或指定兩版都有的 dataset", file=sys.stderr)
+        return 3
     if not ds1:
         print(f"\n1.0 還沒有 {ds0['name']}。這個比對不上傳檔案，要先讓 kb-stack 把這個空間用 1.0 重新解析一次：\n"
               f"  cd kb-stack && ./scripts/ragflow-migrate.sh switch && ./scripts/ragflow-migrate.sh pilot --space {slug}\n"
