@@ -256,6 +256,16 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("比較總表", rep)
 
+    def test_run_without_files_says_where_to_put_them(self):
+        empty = os.path.join(self.tmp, "empty")
+        self.write_conf(BENCH_FILES=empty)
+        code, out = self.sh("run", "all")
+        self.assertEqual(code, 2)
+        self.assertIn(f"{empty}/general/", out)
+        self.assertIn(f"{empty}/complex-pdf/", out)
+        self.assertIn("space", out)
+        self.assertFalse(os.path.exists(self.out), "不能寫出空的總表")
+
     def test_run_refuses_when_check_fails(self):
         self.write_conf(V1_KEY="bad")
         code, out = self.sh("run", "general")
