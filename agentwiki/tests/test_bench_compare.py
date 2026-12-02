@@ -32,6 +32,7 @@ class Fake:
     def __init__(self, dialect, version, key):
         self.dialect, self.version, self.key = dialect, version, key
         self.datasets, self.docs, self.n = {}, {}, 0
+        self.fail_doc_list = 0     # 列文件前幾次回 500（模擬解析中忙到查不到）
 
     def nid(self):
         self.n += 1
@@ -101,6 +102,9 @@ def handler(fake):
                 key = "ingestion_status" if fake.dialect == "v1" else "run"
                 fake.docs[parts[3]].append({"id": i, "name": name, "content": content, key: "UNSTART"})
                 return self.reply({"code": 0, "data": [{"id": i}]})
+            if len(parts) == 5 and parts[4] == "documents" and m == "GET" and fake.fail_doc_list > 0:
+                fake.fail_doc_list -= 1
+                return self.reply({"code": 500, "message": "busy"}, 500)
             if len(parts) == 5 and parts[4] == "documents" and m == "GET":
                 return self.reply({"code": 0, "data": {"docs": fake.docs[parts[3]], "total": len(fake.docs[parts[3]])}})
             if len(parts) == 5 and parts[4] == "chunks" and m == "POST":
@@ -139,6 +143,13 @@ def serve(fake):
 
 
 class HitTest(unittest.TestCase):
+    def test_html_table_chunks_are_compared_as_plain_text(self):
+        self.assertEqual(bench.plain("<table><tr><td>工頻磁場</td><td>PASS</td></tr></table> &gt; 6.2"),
+                         "工頻磁場 PASS > 6.2")
+        chunks = [{"content": "<tr><td>Port</td><td>NA</td></tr>"},
+                  {"content": "<td>0.282</td><td>41.897</td><td>32.261</td>"}]
+        self.assertEqual(bench.first_hit(chunks, ["41.897 32.261"], 5), 2, "同樣的值，一邊是表格標記也要命中")
+
     def test_first_hit_and_questions_file(self):
         chunks = [{"content": "無關"}, {"content_with_weight": "額定電壓 220 V"}]
         self.assertEqual(bench.first_hit(chunks, ["220V"], 5), 2, "忽略空白")
@@ -268,6 +279,29 @@ class CompareTest(Base):
         self.assertIn(f"{empty}/complex-pdf/", out)
         self.assertIn("fetch", out)
         self.assertFalse(os.path.exists(self.out), "不能寫出空的總表")
+
+    def test_busy_server_status_errors_do_not_abort_the_run(self):
+        # 正式機實際發生過：0.26 解析 PDF 時忙到查詢逾時，整個版本被記成 timed out
+        self.v0.fail_doc_list = 3
+        code, out = self.sh("run", "general")
+        self.assertEqual(code, 0, out)
+        [stamp] = os.listdir(self.out)
+        with open(os.path.join(self.out, stamp, "general", "summary.json"), encoding="utf-8") as f:
+            s = json.load(f)
+        self.assertEqual(s["v026"]["ok"], "2 / 2")
+        self.assertEqual(s["v026"]["errors"], [])
+        self.assertIn("查詢狀態失敗（第 1 次）", out)
+
+    def test_errors_name_the_step(self):
+        self.v0.key = "rotated"   # 建 dataset 那一步就失敗
+        self.write_conf(V0_URL=f"http://127.0.0.1:{self.p0}", V0_KEY="k0-secret-key")
+        res = bench.run_target({"name": "v026", "url": f"http://127.0.0.1:{self.p0}", "key": "k0-secret-key",
+                                "project": "x", "embedding": None}, [os.path.join(self.files, "general", "a.txt")],
+                               bench.argparse.Namespace(no_stats=True, chunk_method="naive", timeout=5, poll=0,
+                                                        question=None, questions_file=None, auto_questions=0,
+                                                        cooldown=0, keep=False, top_k=5, retrieval_runs=1),
+                               "t")
+        self.assertTrue(res["errors"][0].startswith("建立 dataset："), res["errors"])
 
     def test_run_refuses_when_check_fails(self):
         self.write_conf(V1_KEY="bad")
@@ -460,6 +494,10 @@ class FetchTest(Base):
                              "name": f"同名.{ext}" if i < 2 else f"{space}{i}.{ext}",
                              "size": 100 * (i + 1), "ext": ext, "path": path})
         rows.append({"space": "big", "id": "z", "name": "a.zip", "size": 10, "ext": "zip", "path": "/x"})
+        # Office 開檔留下的鎖定檔：不是文件，不能抽到
+        for i in range(5):
+            rows.append({"space": "big", "id": f"lock{i}", "name": f"~$lock{i}.docx", "size": 162, "ext": "docx",
+                         "path": rows[0]["path"]})
         rows.append({"space": "big", "id": "y", "name": "gone.pdf", "size": 10, "ext": "pdf", "path": None})
         bindir = fake_docker(self.tmp, [container("w1", "kb-stack-kb-worker-light-1", "kb", "kb-stack", "kb-worker-light", {})],
                              exec_out="log line\n@@FETCH@@" + json.dumps({"root": store, "rows": rows}) + "\n")
@@ -471,6 +509,7 @@ class FetchTest(Base):
         gen = sorted(x for x in os.listdir(os.path.join(self.files, "general")) if x != "questions.txt")
         self.assertEqual(len([x for x in pdfs if x.endswith(".pdf")]), 3, "每類最多 --max 份")
         self.assertEqual(len(gen), 3)
+        self.assertFalse(any(x.startswith("~$") for x in gen), "不能抽到 Office 鎖定檔")
         self.assertIn("同名_1.docx", gen, "同名檔不能互相覆蓋")
         self.assertTrue(os.path.exists(os.path.join(self.files, "general", "questions.txt")), "題目檔保留")
         self.assertFalse(os.path.exists(old), "原有測試檔要搬走")
