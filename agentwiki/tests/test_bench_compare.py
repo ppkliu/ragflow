@@ -482,6 +482,32 @@ class FetchTest(Base):
         self.assertEqual(m["space"], "big")
         self.assertEqual(len(m["files"]), 6)
 
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_fetch_node_output_is_not_truncated_through_a_pipe(self):
+        # 正式機實際發生過：附件清單超過 64KB，console.log 後 process.exit 把輸出截斷
+        app = os.path.join(self.tmp, "app")
+        for rel, code in (
+            ("src/config.mjs", "export const config = { docmostStorageRoot: '/s' };"),
+            ("src/db/pool.mjs", "export function getDocmostPool() { return { query: async () => ({ rows: "
+             "Array.from({ length: 5000 }, (_, i) => ({ slug: 'big', space_name: 'Big', id: 'att-' + i, "
+             "file_name: '很長的附件名稱_' + i + '.pdf', file_path: 'p/' + i + '.pdf', file_size: i, file_ext: 'pdf' })) }) }; }\n"
+             "export async function closePools() {}"),
+            ("src/sources/storage.mjs", "export class LocalAttachmentStorage { constructor({ root }) { this.root = root; } "
+             "resolve(p) { return this.root + '/' + p; } }"),
+        ):
+            os.makedirs(os.path.dirname(os.path.join(app, rel)), exist_ok=True)
+            with open(os.path.join(app, rel), "w", encoding="utf-8") as f:
+                f.write(code)
+        r = subprocess.run(["node", "--input-type=module", "-e", scan.FETCH_NODE], capture_output=True, text=True,
+                           env={**os.environ, "KB_APP_ROOT": app}, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreater(len(r.stdout), 200_000, "要大到超過 pipe 緩衝")
+        data = scan.parse_fetch_output("某行日誌\n" + r.stdout)
+        self.assertEqual(len(data["rows"]), 5000)
+        self.assertEqual(data["rows"][-1]["path"], "/s/p/4999.pdf")
+        with self.assertRaises(RuntimeError):
+            scan.parse_fetch_output(r.stdout[:61131])
+
     def test_fetch_without_kb_worker_fails_clearly(self):
         bindir = fake_docker(self.tmp, [])
         code, out = self.sh("fetch", env={"PATH": bindir + os.pathsep + os.environ["PATH"]})
