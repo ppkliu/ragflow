@@ -156,7 +156,8 @@ class HitTest(unittest.TestCase):
             shutil.rmtree(d)
 
 
-class CompareTest(unittest.TestCase):
+class Base(unittest.TestCase):
+    """兩台假 RAGFlow、測試檔與設定檔；不含測試，給各組測試繼承。"""
     def setUp(self):
         self.v1, self.v0 = Fake("v1", "v1.0.0", "k1-secret-key"), Fake("v0", "v0.26.4", "k0-secret-key")
         self.s1, self.p1 = serve(self.v1)
@@ -202,6 +203,8 @@ class CompareTest(unittest.TestCase):
                            text=True, env=e, timeout=120)
         return r.returncode, r.stdout + r.stderr
 
+
+class CompareTest(Base):
     def test_check_resolves_keys_and_sources(self):
         code, out = self.sh("check")
         self.assertEqual(code, 0, out)
@@ -263,7 +266,7 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn(f"{empty}/general/", out)
         self.assertIn(f"{empty}/complex-pdf/", out)
-        self.assertIn("space", out)
+        self.assertIn("fetch", out)
         self.assertFalse(os.path.exists(self.out), "不能寫出空的總表")
 
     def test_run_refuses_when_check_fails(self):
@@ -274,17 +277,24 @@ class CompareTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.out))
 
 
-def fake_docker(tmp, inspect):
-    """PATH 裡的假 docker：ps -q 與 inspect 回傳給定的容器。"""
+def fake_docker(tmp, inspect, exec_out=None):
+    """PATH 裡的假 docker：ps -q 與 inspect 回傳給定的容器；exec 印 exec_out；
+    cp <容器>:<路徑> <目的> 把主機上的同一個路徑複製過去（測試裡「容器內路徑」就是主機的暫存檔）。"""
     bindir = os.path.join(tmp, "bin")
     os.makedirs(bindir, exist_ok=True)
     data = os.path.join(tmp, "inspect.json")
     with open(data, "w") as f:
         json.dump(inspect, f)
+    ex = os.path.join(tmp, "exec.out")
+    with open(ex, "w") as f:
+        f.write(exec_out or "")
     with open(os.path.join(bindir, "docker"), "w") as f:
         f.write("#!/bin/sh\n"
                 f'case "$1" in ps) python3 -c "import json;[print(c[\'Id\']) for c in json.load(open(\'{data}\'))]" ;;\n'
-                f'  inspect) cat "{data}" ;; *) exit 0 ;; esac\n')
+                f'  inspect) cat "{data}" ;;\n'
+                f'  exec) cat "{ex}" ;;\n'
+                '  cp) src="${2#*:}"; cp "$src" "$3" ;;\n'
+                '  *) exit 0 ;; esac\n')
     os.chmod(os.path.join(bindir, "docker"), 0o755)
     return bindir
 
@@ -298,7 +308,7 @@ def container(cid, name, image, project, service, env, ports=None, workdir=None)
             "NetworkSettings": {"Ports": {cp: [{"HostIp": "0.0.0.0", "HostPort": str(hp)}] for cp, hp in (ports or {}).items()}}}
 
 
-class SetupTest(CompareTest):
+class SetupTest(Base):
     def test_setup_scans_docker_and_writes_conf(self):
         kbdir = os.path.join(self.tmp, "kb-stack")
         os.makedirs(kbdir)
@@ -337,7 +347,7 @@ class SetupTest(CompareTest):
         self.assertNotIn("k0-secret-key", out, "終端機上不印 key")
 
 
-class SpaceTest(CompareTest):
+class SpaceTest(Base):
     def seed(self, v1_docs=True):
         big = [("a.pdf", "第一份 型號 AX-2000 額定電壓 220V 的規格表", "DONE", 100.0, 10),
                ("b.docx", "請假 三天 以上 由部門主管 核准 流程 Policy-2024", "DONE", 20.0, 4),
@@ -405,6 +415,78 @@ class SpaceTest(CompareTest):
         self.assertIn("舊版", out)
         self.assertIn("other_account_ds", out)
         self.assertIn("printenv KB_DEEP_PARSE_BACKEND", out)
+
+
+class SoloTest(Base):
+    def test_solo_runs_only_v1_with_auto_questions(self):
+        # 沒有舊版的設定也能跑；沒有題目檔時自動出題
+        os.remove(os.path.join(self.files, "general", "questions.txt"))
+        with open(os.path.join(self.files, "general", "a.txt"), "w", encoding="utf-8") as f:
+            f.write("員工請假超過三天以上，須先經部門主管核准，再送人事單位備查，並於系統登錄請假紀錄。")
+        with open(self.kbenv, "w") as f:
+            f.write("")
+        code, out = self.sh("solo", "all", "--twice")
+        self.assertEqual(code, 0, out)
+        code2, out2 = self.sh("check", env={"ONLY": "v1"})
+        self.assertIn("略過（solo", out2)
+        [stamp] = os.listdir(self.out)
+        root = os.path.join(self.out, stamp)
+        self.assertIn("general-repeat", os.listdir(root))
+        with open(os.path.join(root, "general", "summary.json"), encoding="utf-8") as f:
+            s = json.load(f)
+        self.assertEqual(list(s), ["v100"], "只有 1.0")
+        self.assertGreater(s["v100"]["judged"], 0, "要自動出題")
+        self.assertEqual(s["v100"]["hit"], 1.0, "自動題目是原文片段，假伺服器找得回來")
+        with open(os.path.join(root, "summary.md"), encoding="utf-8") as f:
+            summary = f.read()
+        self.assertIn("# RAGFlow 1.0 效能報表", summary)
+        self.assertIn("依副檔名", summary)
+        self.assertIn("| .txt |", summary)
+        self.assertNotIn("v026", summary)
+        self.assertEqual(self.v0.datasets, {}, "舊版完全不碰")
+
+
+class FetchTest(Base):
+    def test_fetch_copies_largest_space_attachments(self):
+        store = os.path.join(self.tmp, "storage")
+        os.makedirs(store)
+        rows = []
+        for space, n, ext in (("big", 4, "pdf"), ("big", 3, "docx"), ("small", 2, "pdf")):
+            for i in range(n):
+                path = os.path.join(store, f"{space}{ext}{i}.{ext}")
+                with open(path, "wb") as f:
+                    f.write(b"x" * (100 * (i + 1)))
+                rows.append({"space": space, "spaceName": space.upper(), "id": f"{space}-{ext}-{i}",
+                             "name": f"同名.{ext}" if i < 2 else f"{space}{i}.{ext}",
+                             "size": 100 * (i + 1), "ext": ext, "path": path})
+        rows.append({"space": "big", "id": "z", "name": "a.zip", "size": 10, "ext": "zip", "path": "/x"})
+        rows.append({"space": "big", "id": "y", "name": "gone.pdf", "size": 10, "ext": "pdf", "path": None})
+        bindir = fake_docker(self.tmp, [container("w1", "kb-stack-kb-worker-light-1", "kb", "kb-stack", "kb-worker-light", {})],
+                             exec_out="log line\n@@FETCH@@" + json.dumps({"root": store, "rows": rows}) + "\n")
+        old = os.path.join(self.files, "general", "a.txt")
+        code, out = self.sh("fetch", "--max", "3", env={"PATH": bindir + os.pathsep + os.environ["PATH"]})
+        self.assertEqual(code, 0, out)
+        self.assertIn("空間 big", out)
+        pdfs = sorted(os.listdir(os.path.join(self.files, "complex-pdf")))
+        gen = sorted(x for x in os.listdir(os.path.join(self.files, "general")) if x != "questions.txt")
+        self.assertEqual(len([x for x in pdfs if x.endswith(".pdf")]), 3, "每類最多 --max 份")
+        self.assertEqual(len(gen), 3)
+        self.assertIn("同名_1.docx", gen, "同名檔不能互相覆蓋")
+        self.assertTrue(os.path.exists(os.path.join(self.files, "general", "questions.txt")), "題目檔保留")
+        self.assertFalse(os.path.exists(old), "原有測試檔要搬走")
+        olds = [x for x in os.listdir(self.files) if x.startswith("old-")]
+        self.assertEqual(len(olds), 1)
+        self.assertTrue(os.path.exists(os.path.join(self.files, olds[0], "general", "a.txt")), "搬到 old-，不刪")
+        with open(os.path.join(self.files, "manifest.json"), encoding="utf-8") as f:
+            m = json.load(f)
+        self.assertEqual(m["space"], "big")
+        self.assertEqual(len(m["files"]), 6)
+
+    def test_fetch_without_kb_worker_fails_clearly(self):
+        bindir = fake_docker(self.tmp, [])
+        code, out = self.sh("fetch", env={"PATH": bindir + os.pathsep + os.environ["PATH"]})
+        self.assertEqual(code, 1)
+        self.assertIn("kb-worker-light", out)
 
 
 if __name__ == "__main__":
