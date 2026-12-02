@@ -326,6 +326,56 @@ agentwiki/bench.py --files ~/bench-files \
 - 每個 target 建一個暫用 dataset `kbbench_<名稱>_<時間>`，跑完刪除（`--keep` 保留）。
 - 計時用單調時鐘，主機校時（WSL 常見）不會讓耗時失真。
 - 兩邊的解析器、並行 worker 數與 embedding 模型不同時，比的是「整套預設行為」。
+- `--questions-file q.txt`：每行 `問題 | 預期字詞1, 字詞2`。除了量延遲，還會判斷前 `--top-k` 個 chunk 有沒有命中，
+  報表列出命中率、第一名命中率和 MRR。
+
+### 一鍵比較：`bench-compare.sh`（一般文件、複雜 PDF、檢索）
+
+`bench.py` 的包裝。它會自動從部署好的 `.env` 找出兩版的網址、key 和 compose project，把測試檔分成兩類各跑一次，
+最後輸出一張總表。全部走兩版各自的 HTTP API。
+
+**放在哪裡、在哪裡跑**：腳本在 ragflow repo（`AgentWiki/ragflow`，分支 `agentwiki/v1.0.0`）的 `agentwiki/`。
+在**裝 1.0 的那台主機**、從 repo 根目錄執行。要能跑 `docker` 指令，才記得到 CPU 和記憶體。
+0.26 在別台也能比耗時和檢索，只是沒有它的資源數字。
+
+```bash
+cd /path/to/AgentWiki/ragflow
+./agentwiki/bench-compare.sh init        # 建設定檔與測試檔目錄
+vi /opt/AgentWiki/shared/env/ragflow-bench.conf
+# 放測試檔（各 10–20 份）並寫題目：
+#   /opt/AgentWiki/shared/ragflow-bench/files/general/       docx、xlsx、pptx、txt、md、文字型 PDF
+#   /opt/AgentWiki/shared/ragflow-bench/files/complex-pdf/   多欄、表格、掃描檔 PDF
+#   兩個目錄各一份 questions.txt：每行「問題 | 預期字詞」，5–10 題
+./agentwiki/bench-compare.sh check       # 唯讀：每個值實際用了什麼、從哪裡來，兩版連線與 key 是否有效
+./agentwiki/bench-compare.sh run all --twice   # --twice：再用相反順序跑一次，排除先後順序的影響
+./agentwiki/bench-compare.sh report      # 最近一次的總表
+```
+
+**需要的設定，以及 key 從哪裡取**（設定檔範本是 `agentwiki/bench.conf.example`，留空的值會自動找）：
+
+| 項目 | 1.0 | 0.26（測試機是 0.24） |
+|---|---|---|
+| API 網址 | `/opt/AgentWiki/shared/env/ragflow.env` 的 `SVR_HTTP_PORT`，自動組成 `http://127.0.0.1:<埠>`（測試機 19383） | `V0_URL`。沒填時，用 kb-stack `.env` 的 `RAGFLOW_BASE_URL`，條件是它還指著舊版 |
+| API key | 同一個檔的 `RAGFLOW_KB_API_KEY`，`setup-models.sh` 建的服務帳號 key | 依序找：① `V0_KEY` 或 `V0_KEY_FILE`；② kb-stack `.env` 的 `RAGFLOW_API_KEY`，只在跟 `V0_URL` 同埠時用；③ kb-stack 已經 `ragflow-migrate.sh switch` 時，用 switch 前的 `.env` 備份（路徑記在 `AgentWiki/bak/ragflow-migrate/env-backup`）；④ 都沒有時，到 0.26 Web → 右上頭像 → API 建一把 |
+| compose project（記資源用量） | 同一個檔的 `COMPOSE_PROJECT_NAME`，預設 `ragflow-v100` | `V0_PROJECT`，或從 `V0_ENV`（0.26 安裝目錄的 `docker/.env`）讀。都沒有時，自動找跑著 `infiniflow/ragflow` image 的另一個 project |
+| embedding | `V1_EMBEDDING`，空白表示用帳號預設 | `V0_EMBEDDING`。要公平比較命中率，兩版最好用同一個 embedding 服務 |
+
+`1.0 的 docker/.env` 指的就是這個檔：`repo-deploy.sh` 部署時，`<repo>/runtime/docker/.env` 是指向它的 symlink。
+
+- **設定檔含 key**，預設放在 `/opt/AgentWiki/shared/env/ragflow-bench.conf`，權限 600。放在 repo 裡的話用 `agentwiki/bench.conf`，已列在 `.gitignore`。
+  環境變數會蓋過設定檔，臨時改一項不必改檔。`check` 印出的 key 會遮住。
+- **報告**在 `AgentWiki/bak/ragflow-bench/<時間>/`，不在工作區時是 `~/ragflow-bench/`：
+  - `summary.md` 是兩類 × 兩版的總表，附比值，時間類小於 1 代表 1.0 比較快。
+  - 各類子目錄的 `report.md` 有各檔案、各容器和每一題檢索的細節。
+- **題目怎麼出**：預期字詞要選「只出現在答案那一段」的，例如數字、型號、表格裡的值；太常見的詞每題都會命中。
+  複雜 PDF 建議出表格裡的值，最能看出表格有沒有被正確切出來。
+- 每個版本、每一類各建一個暫用 dataset `kbbench_*`，跑完就刪，不會動到既有的 dataset。
+  跑之前先確認沒有搬移排程正在跑（`ragflow-migrate.sh schedule status`），不然解析會互搶 CPU。
+- 測試：`python3 agentwiki/tests/test_bench_compare.py`。用假的 0.26 和 1.0 伺服器測，不需要真的 RAGFlow 或 docker。
+- 完整操作說明（檔案位置、key 與 .env、題目怎麼出、報告怎麼看、常見問題）：`agentwiki/BENCH_COMPARE.md`。
+- **正式機**：包裡已經帶了 `bench-compare.sh`、`bench-scan.py`、`bench.conf.example` 和 `BENCH_COMPARE.md`，部署後就在 `/opt/AgentWiki/ragflow/ragflow-prod-v1.0.0/`。
+  - `./bench-compare.sh setup`：掃描 docker，從 1.0 的 `.env` 和 kb-stack 容器找出兩版的 key，寫進設定檔。
+  - `./bench-compare.sh space`：不上傳檔案，比較附件最多的空間，前提是 kb-stack 已經把這個空間用 1.0 重新解析過一次。
 
 ## 四之二、把舊版的 dataset 搬過來（`migrate-datasets.py`）
 
