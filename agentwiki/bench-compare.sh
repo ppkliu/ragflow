@@ -295,11 +295,20 @@ cmd_run(){
   done
   cmd_check > /dev/null 2>&1 || { red "設定有問題，先跑 $0 check"; exit 2; }
   local cats=("${CATS[@]}"); [ "$which" = all ] || cats=("$which")
+  # 一份測試檔都沒有時不要產生空的總表（看起來像跑完了）
+  local have=0 c
+  for c in "${cats[@]}"; do [ "$(count_files "$BENCH_FILES/$c")" -gt 0 ] && have=1; done
+  if [ "$have" = 0 ]; then
+    red "測試檔目錄沒有檔案，沒有東西可以比："
+    for c in "${cats[@]}"; do red "    $BENCH_FILES/$c/   （${LABEL[$c]}）"; done
+    red "  把檔案放進去再跑；不想準備測試檔，改用 $0 space（直接比 kb-stack 空間裡已解析的附件，不上傳）"
+    exit 2
+  fi
   local stamp; stamp="$(date +%Y%m%d-%H%M%S)"
-  local root="$OUT/$stamp" rc=0 c
+  local root="$OUT/$stamp" rc=0
   mkdir -p "$root"
   for c in "${cats[@]}"; do
-    [ "$(count_files "$BENCH_FILES/$c")" -gt 0 ] || { ylw "  略過 $c：沒有檔案"; continue; }
+    [ "$(count_files "$BENCH_FILES/$c")" -gt 0 ] || { ylw "  略過 $c：$BENCH_FILES/$c/ 沒有檔案"; continue; }
     run_one "$c" "$root/$c" v1 || rc=1
     [ "$twice" = 1 ] && { run_one "$c" "$root/$c-reversed" v0 || rc=1; }
   done
