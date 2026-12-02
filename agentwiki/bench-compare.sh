@@ -7,6 +7,10 @@
 #                                                     寫進設定檔，建測試檔目錄，最後跑 check
 #   ./bench-compare.sh space [--space <slug>]         不上傳任何檔案：挑附件最多、兩版都有的 kb-stack 空間，
 #                                                     比兩版已解析結果的解析時間、chunks，並自動出題比檢索
+#   ./bench-compare.sh fetch [--space <slug>]         從 kb-stack 容器取附件最多的空間的附件當測試檔
+#                                                     （PDF → complex-pdf/，其他 → general/；不上傳、不改資料）
+#   ./bench-compare.sh solo [general|complex-pdf|all] [--twice]
+#                                                     只測 1.0：解析速度、吞吐量、資源、檢索，輸出 1.0 效能報表
 #   ./bench-compare.sh init                           （手動設定時）建設定檔範本與測試檔目錄
 #   ./bench-compare.sh check                          唯讀：印出實際用的網址 / key / project 與來源，
 #                                                     測兩版連線與 key、數測試檔與問題
@@ -73,7 +77,7 @@ load_conf(){
     [ -n "${!k:-}" ] || printf -v "$k" '%s' "$v"
   done < "$CONF"
   : "${V1_NAME:=v100}" "${V0_NAME:=v026}" "${KB_STACK_ENV:=$HERE/../../kb-stack/.env}"
-  : "${NO_STATS:=0}" "${CHUNK_METHOD:=naive}" "${TOP_K:=5}" "${RETRIEVAL_RUNS:=5}" "${TIMEOUT:=3600}" "${INTERVAL:=5}"
+  : "${NO_STATS:=0}" "${AUTO_QUESTIONS:=10}" "${CHUNK_METHOD:=naive}" "${TOP_K:=5}" "${RETRIEVAL_RUNS:=5}" "${TIMEOUT:=3600}" "${INTERVAL:=5}"
   : "${BENCH_FILES:=/opt/AgentWiki/shared/ragflow-bench/files}"
   if [ -z "${OUT:-}" ]; then
     if [ -d "$HERE/../../bak" ] && [ -w "$HERE/../../bak" ]; then OUT="$(cd "$HERE/../../bak" && pwd)/ragflow-bench"
@@ -246,6 +250,9 @@ cmd_check(){
   if [ -n "${V1_URL:-}" ] && [ -n "${V1_KEY:-}" ]; then
     if out="$(probe "$V1_URL" "$V1_KEY")"; then grn "  ✓ $out"; else red "  ✗ $out"; bad=1; fi
   else red "  ✗ 缺 URL 或 key：設 V1_ENV 指到 1.0 的 docker/.env，或直接填 V1_URL / V1_KEY"; bad=1; fi
+  if [ "${ONLY:-}" = v1 ]; then
+    bold "==> 舊版：略過（solo，只測 1.0）"
+  else
   bold "==> RAGFlow 0.26（$V0_NAME）"
   printf '  %-9s %s  ← %s\n' URL "${V0_URL:-（未設定）}" "${SRC[V0_URL]:-—}"
   printf '  %-9s %s  ← %s\n' key "$(mask "${V0_KEY:-}")" "${SRC[V0_KEY]:-—}"
@@ -254,12 +261,14 @@ cmd_check(){
     if out="$(probe "$V0_URL" "$V0_KEY")"; then grn "  ✓ $out"; else red "  ✗ $out"; bad=1; fi
   else red "  ✗ 缺 URL 或 key：0.26 Web → 頭像 → API 建一把，填 V0_URL 與 V0_KEY（或 V0_KEY_FILE）"; bad=1; fi
   if [ -n "${V1_URL:-}" ] && [ "${V1_URL%/}" = "$(v="${V0_URL:-}"; echo "${v%/}")" ]; then red "  ✗ V1_URL 與 V0_URL 是同一個"; bad=1; fi
+  fi
   bold "==> 測試檔（$BENCH_FILES）"
   for c in "${CATS[@]}"; do
     n="$(count_files "$BENCH_FILES/$c")"; q="$(count_q "$BENCH_FILES/$c/questions.txt")"
     printf '  %-12s %3s 份檔案、%3s 題  %s\n' "$c" "$n" "$q" "${LABEL[$c]}"
-    [ "$n" -gt 0 ] || ylw "    沒有檔案（$0 init 會建目錄）"
-    [ "$q" -gt 0 ] || ylw "    沒有題目：只量解析，不量檢索命中"
+    [ "$n" -gt 0 ] || ylw "    沒有檔案：$0 fetch 從 kb-stack 取最大空間的附件，或自己放進去"
+    [ "$q" -gt 0 ] || { [ "${AUTO_QUESTIONS:-0}" -gt 0 ] && echo "    沒有題目：自動從解析結果出 $AUTO_QUESTIONS 題" \
+                        || ylw "    沒有題目：只量解析，不量檢索命中"; }
   done
   echo "  報告位置：$OUT/<時間>/"
   [ "$bad" = 0 ] && grn "設定 OK，可以 $0 run all" || { red "有問題，修好再跑"; return 2; }
@@ -268,14 +277,16 @@ cmd_check(){
 run_one(){  # run_one <類別> <目錄> <先跑的 v1|v0>
   local c="$1" dir="$2" first="$3" rc=0 q=()
   local qf="$BENCH_FILES/$c/questions.txt"
-  [ "$(count_q "$qf")" -gt 0 ] && q=(--questions-file "$qf")
-  local -a T1=(--target "$V1_NAME" "$V1_URL" env:BENCH_K_V1 "$V1_PROJECT") T0=(--target "$V0_NAME" "$V0_URL" env:BENCH_K_V0 "${V0_PROJECT:-none}")
+  if [ "$(count_q "$qf")" -gt 0 ]; then q=(--questions-file "$qf")
+  elif [ "${AUTO_QUESTIONS:-0}" -gt 0 ]; then q=(--auto-questions "$AUTO_QUESTIONS"); fi
+  local -a T1=(--target "$V1_NAME" "$V1_URL" env:BENCH_K_V1 "$V1_PROJECT") T0=(--target "$V0_NAME" "${V0_URL:-}" env:BENCH_K_V0 "${V0_PROJECT:-none}")
   [ -n "${V1_EMBEDDING:-}" ] && T1+=("$V1_EMBEDDING")
   [ -n "${V0_EMBEDDING:-}" ] && T0+=("$V0_EMBEDDING")
   local -a order
-  if [ "$first" = v1 ]; then order=("${T1[@]}" "${T0[@]}"); else order=("${T0[@]}" "${T1[@]}"); fi
+  if [ "${ONLY:-}" = v1 ]; then order=("${T1[@]}")
+  elif [ "$first" = v1 ]; then order=("${T1[@]}" "${T0[@]}"); else order=("${T0[@]}" "${T1[@]}"); fi
   bold "==> ${LABEL[$c]}（$(count_files "$BENCH_FILES/$c") 份）→ $dir"
-  BENCH_K_V1="$V1_KEY" BENCH_K_V0="$V0_KEY" python3 "$BENCH_PY" --files "$BENCH_FILES/$c" "${order[@]}" \
+  BENCH_K_V1="$V1_KEY" BENCH_K_V0="${V0_KEY:-}" python3 "$BENCH_PY" --files "$BENCH_FILES/$c" "${order[@]}" \
     --label "${LABEL[$c]}" --chunk-method "$CHUNK_METHOD" --top-k "$TOP_K" --retrieval-runs "$RETRIEVAL_RUNS" \
     --timeout "$TIMEOUT" --interval "$INTERVAL" --out "$dir" ${q[@]+"${q[@]}"} \
     $([ "${NO_STATS:-0}" = 1 ] && echo --no-stats) || rc=$?
@@ -301,7 +312,7 @@ cmd_run(){
   if [ "$have" = 0 ]; then
     red "測試檔目錄沒有檔案，沒有東西可以比："
     for c in "${cats[@]}"; do red "    $BENCH_FILES/$c/   （${LABEL[$c]}）"; done
-    red "  把檔案放進去再跑；不想準備測試檔，改用 $0 space（直接比 kb-stack 空間裡已解析的附件，不上傳）"
+    red "  $0 fetch 會從 kb-stack 取出附件最多的空間的附件放進去（不上傳、不改資料）；或自己放檔案"
     exit 2
   fi
   local stamp; stamp="$(date +%Y%m%d-%H%M%S)"
@@ -310,7 +321,8 @@ cmd_run(){
   for c in "${cats[@]}"; do
     [ "$(count_files "$BENCH_FILES/$c")" -gt 0 ] || { ylw "  略過 $c：$BENCH_FILES/$c/ 沒有檔案"; continue; }
     run_one "$c" "$root/$c" v1 || rc=1
-    [ "$twice" = 1 ] && { run_one "$c" "$root/$c-reversed" v0 || rc=1; }
+    # 只測 1.0 時第二次是同樣條件再跑一次（看數字穩不穩）；比較時是相反順序
+    [ "$twice" = 1 ] && { run_one "$c" "$root/$c-$([ "${ONLY:-}" = v1 ] && echo repeat || echo reversed)" v0 || rc=1; }
   done
   summarize "$root"
   [ "$rc" = 0 ] && grn "完成：$root/summary.md" || ylw "有版本出錯，見各 report.md：$root"
@@ -318,10 +330,21 @@ cmd_run(){
 }
 
 summarize(){
-  python3 - "$1" "$V1_NAME" "$V0_NAME" <<'PY' > "$1/summary.md"
+  python3 - "$1" "$V1_NAME" "$V0_NAME" "${ONLY:-}" "$BENCH_FILES" <<'PY' > "$1/summary.md"
 import json, os, sys
-root, n1, n0 = sys.argv[1:4]
-L = [f"# RAGFlow 1.0 與舊版效能比較總表", "", f"- 結果目錄：`{root}`", f"- 比值 = {n1} ÷ {n0}；時間類 < 1 代表 1.0 比較快", ""]
+root, n1, n0, only, files_dir = sys.argv[1:6]
+solo = only == "v1"
+src = ""
+try:
+    m = json.load(open(os.path.join(files_dir, "manifest.json"), encoding="utf-8"))
+    src = f"- 測試檔：kb-stack 空間 `{m['space']}` 的附件（{m['why']}，{m['fetched_at']} 取出，{len(m['files'])} 份；清單 `{files_dir}/manifest.json`）"
+except (OSError, ValueError, KeyError):
+    src = f"- 測試檔：`{files_dir}`"
+if solo:
+    L = ["# RAGFlow 1.0 效能報表", "", f"- 結果目錄：`{root}`", src, ""]
+else:
+    L = [f"# RAGFlow 1.0 與舊版效能比較總表", "", f"- 結果目錄：`{root}`", src,
+         f"- 比值 = {n1} ÷ {n0}；時間類 < 1 代表 1.0 比較快", ""]
 def g(d, k):
     v = d.get(k)
     return v if isinstance(v, (int, float)) else None
@@ -341,24 +364,73 @@ for sub in sorted(os.listdir(root)):
         continue
     s = json.load(open(p, encoding="utf-8"))
     a, b = s.get(n1, {}), s.get(n0, {})
-    L += [f"## {sub}", "", f"| 項目 | {n1}（{a.get('version','?')}） | {n0}（{b.get('version','?')}） | 比值 |", "|---|---:|---:|---:|",
-          f"| 解析成功 | {a.get('ok','—')} | {b.get('ok','—')} | |"]
-    for label, k, unit, nd, _ in rows:
-        L.append(f"| {label} | {f(g(a, k), unit, nd)} | {f(g(b, k), unit, nd)} | {ratio(g(a, k), g(b, k))} |")
-    L.append(f"| 檢索命中率 / 第一名 / MRR | {pc(g(a,'hit'))} / {pc(g(a,'hit1'))} / {f(g(a,'mrr'),'',2)} "
-             f"| {pc(g(b,'hit'))} / {pc(g(b,'hit1'))} / {f(g(b,'mrr'),'',2)} | |")
-    for name, d in ((n1, a), (n0, b)):
+    hitrow = lambda d: f"{pc(g(d,'hit'))} / {pc(g(d,'hit1'))} / {f(g(d,'mrr'),'',2)}"  # noqa: E731
+    if solo:
+        L += [f"## {sub}", "", f"| 項目 | {n1}（{a.get('version','?')}） |", "|---|---:|", f"| 解析成功 | {a.get('ok','—')} |",
+              f"| 測試檔大小 | {f(g(a, 'mb'), ' MB')} |"]
+        for label, k, unit, nd, _ in rows:
+            L.append(f"| {label} | {f(g(a, k), unit, nd)} |")
+        L.append(f"| 檢索命中率 / 第一名 / MRR（{a.get('judged', 0)} 題） | {hitrow(a)} |")
+    else:
+        L += [f"## {sub}", "", f"| 項目 | {n1}（{a.get('version','?')}） | {n0}（{b.get('version','?')}） | 比值 |", "|---|---:|---:|---:|",
+              f"| 解析成功 | {a.get('ok','—')} | {b.get('ok','—')} | |"]
+        for label, k, unit, nd, _ in rows:
+            L.append(f"| {label} | {f(g(a, k), unit, nd)} | {f(g(b, k), unit, nd)} | {ratio(g(a, k), g(b, k))} |")
+        L.append(f"| 檢索命中率 / 第一名 / MRR | {hitrow(a)} | {hitrow(b)} | |")
+    # 依副檔名：每份解析秒數與每 MB 秒數（伺服器記錄的 process_duration）
+    try:
+        res = json.load(open(os.path.join(root, sub, "result.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        res = []
+    for r in res:
+        if solo and r.get("name") != n1:
+            continue
+        by = {}
+        for x in r.get("files", []):
+            if x.get("state") == "done" and isinstance(x.get("process_duration_s"), (int, float)):
+                by.setdefault(os.path.splitext(x["file"])[1].lower().lstrip(".") or "?", []).append(x)
+        if by:
+            L += ["", f"{r['name']} 依副檔名：", "", "| 副檔名 | 份數 | MB | 平均秒數 | 最長秒數 | 每 MB 秒數 |", "|---|---:|---:|---:|---:|---:|"]
+            for e, xs in sorted(by.items(), key=lambda kv: -len(kv[1])):
+                mb = sum(x["bytes"] for x in xs) / 1048576
+                d = [x["process_duration_s"] for x in xs]
+                L.append(f"| .{e} | {len(xs)} | {mb:,.1f} | {sum(d)/len(d):,.1f} | {max(d):,.1f} | {(sum(d)/mb if mb else 0):,.1f} |")
+        bad = [x for x in r.get("files", []) if x.get("state") not in ("done",)]
+        if bad:
+            L += ["", f"{r['name']} 沒有成功的檔案：" + "、".join(f"`{x['file']}`（{x.get('state')}）" for x in bad[:15])]
+    for name, d in ((n1, a),) if solo else ((n1, a), (n0, b)):
         for e in d.get("errors") or []:
             L.append(f"\n> {name} 錯誤：{e}")
     L += ["", f"細節（各檔案、各容器、每題檢索）：`{os.path.join(root, sub, 'report.md')}`", ""]
-L += ["## 怎麼讀", "",
+L += ["## 怎麼讀", ""] + ([
+      "- `-repeat` 是同樣條件再跑一次的結果；兩次接近才可信，差很多代表有背景負載干擾。",
+      "- 牆鐘是觸發解析到最後一份完成（含排隊）；單份解析時間是 RAGFlow 記在每份文件上的處理時間。",
+      "- 每 MB 秒數可以拿來估全量：乘上 kb-stack `ragflow-migrate.sh plan` 列出的總 MB。",
+      "- 檢索命中：沒有 questions.txt 時，題目是從解析出來的 chunks 自動取原文片段，量的是「找不找得回原文」。",
+      ""] if solo else [
       "- `-reversed` 是相反順序再跑一次的結果；兩次比值接近才可信，差很多代表有快取或背景負載干擾。",
       "- 一般文件看「單份解析時間」與吞吐量；複雜 PDF 另外看 chunks 數與命中率 —— 表格切壞時 chunks 數會怪、命中率會掉。",
       "- 兩版 embedding 不同時，命中率差異也包含 embedding 的差異。",
-      "- 0.x 不在這台時沒有它的記憶體數字。", ""]
+      "- 0.x 不在這台時沒有它的記憶體數字。", ""])
 print("\n".join(L))
 PY
   cat "$1/summary.md"
+}
+
+cmd_fetch(){
+  load_conf
+  local pass=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --space|--max|--max-mb) pass+=("$1" "${2:-}"); shift 2 || { red "$1 後面要接值"; exit 2; } ;;
+      *) red "fetch 不認得：$1（--space <slug> --max <每類幾份> --max-mb <單檔上限>）"; exit 2 ;;
+    esac
+  done
+  command -v docker >/dev/null || { red "fetch 要用 docker 從 kb-stack 容器取檔，這台沒有 docker 指令"; exit 2; }
+  bold "==> 從 kb-stack 取 Docmost 附件當測試檔 → $BENCH_FILES"
+  python3 "$SCAN_PY" fetch --out "$BENCH_FILES" ${pass[@]+"${pass[@]}"} || exit 1
+  init_files > /dev/null
+  echo "接著：$0 solo all（只測 1.0）或 $0 run all（跟舊版比）"
 }
 
 cmd_report(){
@@ -376,6 +448,8 @@ case "$cmd" in
   space)  cmd_space "$@" ;;
   check)  cmd_check ;;
   run)    cmd_run "$@" ;;
+  solo)   ONLY=v1; cmd_run "$@" ;;
+  fetch)  cmd_fetch "$@" ;;
   report) cmd_report "$@" ;;
   help|-h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0" ;;
   *) red "不認得的動作：$cmd（help 看用法）"; exit 2 ;;

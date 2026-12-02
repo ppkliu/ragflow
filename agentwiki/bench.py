@@ -37,6 +37,7 @@ import csv
 import json
 import mimetypes
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -238,6 +239,29 @@ def first_hit(chunks, terms, top_k):
     return None
 
 
+def auto_questions(api, ds_id, docs, n):
+    """沒有題目檔時從這次解析出來的 chunks 出題：每份取最長 chunk 中間 40 字當問題，
+    中間 12 字當預期字詞（命中 = 檢索回來的 chunk 裡有這段原文）。量的是「找不找得回原文」。"""
+    done = [(i, it) for i, it in docs.items() if it.get("state") == "done"]
+    step = max(1, len(done) // max(1, n))
+    qs = []
+    for doc_id, _ in done[::step][:n]:
+        try:
+            data = api.ok("GET", f"/api/v1/datasets/{ds_id}/documents/{doc_id}/chunks?page=1&page_size=30",
+                          what="讀 chunks")
+        except RuntimeError:
+            continue
+        chunks = (data or {}).get("chunks") or []
+        text = re.sub(r"\s+", " ", max((chunk_text(c) for c in chunks), key=len, default="")).strip()
+        if len(text) < 30:
+            continue
+        mid = len(text) // 2
+        key = text[mid - 6: mid + 6].strip()
+        if len(key) >= 6:
+            qs.append((text[max(0, mid - 20): mid + 20].strip(), [key]))
+    return qs
+
+
 def run_target(t, files, args, stamp):
     api = Api(t["url"], t["key"])
     res = {"name": t["name"], "url": t["url"], "project": t["project"], "files": [],
@@ -351,6 +375,13 @@ def run_target(t, files, args, stamp):
 
         # 4) 檢索：延遲（每題問 retrieval_runs 次）與命中（第一次的結果）
         questions = load_questions(args)
+        if not questions and getattr(args, "auto_questions", 0):
+            # 第一個 target 出題，之後的 target 用同一份，才比得起來
+            if getattr(args, "auto_qs", None) is None:
+                args.auto_qs = auto_questions(api, ds_id, docs, args.auto_questions)
+                log(f"   自動出題 {len(args.auto_qs)} 題（從解析出來的 chunks）")
+            questions = args.auto_qs
+            res["auto_questions"] = len(questions)
         if questions:
             if sampler:
                 sampler.phase = "retrieval"
@@ -559,6 +590,8 @@ def main():
     ap.add_argument("--question", action="append", help="量檢索延遲用的問題，可給多次")
     ap.add_argument("--questions-file", help="每行「問題 | 預期字詞1, 字詞2」，量延遲並判斷命中")
     ap.add_argument("--top-k", type=int, default=5, help="命中判斷看前幾個 chunk（預設 5）")
+    ap.add_argument("--auto-questions", type=int, default=0,
+                    help="沒有題目時，從第一個 target 解析出的 chunks 自動出幾題（預設 0 = 不出）")
     ap.add_argument("--label", help="報表標題的分類名稱，例如「一般文件」")
     ap.add_argument("--retrieval-runs", type=int, default=5, help="每個問題問幾次（預設 5）")
     ap.add_argument("--interval", type=float, default=5, help="資源取樣間隔秒數（預設 5）")

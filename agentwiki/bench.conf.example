@@ -58,6 +58,7 @@ OUT=
 CHUNK_METHOD=naive          # 兩類都用（1.0 的 general 等同 naive）
 TOP_K=5                     # 命中判斷看前幾個 chunk
 RETRIEVAL_RUNS=5            # 每題問幾次量延遲
+AUTO_QUESTIONS=10           # 沒有 questions.txt 時，從解析出來的 chunks 自動出幾題（0 = 不出）
 TIMEOUT=3600                # 每個版本每一類的解析逾時（秒）
 INTERVAL=5                  # docker stats 取樣間隔（秒）
 NO_STATS=0                  # 1 = 不記 docker stats（這台沒有 docker 權限時）

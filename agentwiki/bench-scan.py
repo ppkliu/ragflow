@@ -12,7 +12,12 @@
              看能不能找回那份附件（命中率、MRR、延遲）。
              1.0 那邊的 dataset 是 kb-stack 重新解析（ragflow-migrate.sh pilot / run）時建的。
 
+  fetch      從 kb-stack 的容器取出 Docmost 附件當測試檔（不上傳、不改資料庫）：挑附件最多的空間，
+             PDF 放 complex-pdf/、其他放 general/，依大小平均抽樣，用 docker cp 複製出來。
+             讀的是 kb-worker-light 掛著的 Docmost storage 與 Docmost 資料庫，不必重建任何 image。
+
   bench-scan.py discover [--write <設定檔>] [--template <範本>]
+  bench-scan.py fetch --out <BENCH_FILES> [--space <slug>] [--max 20] [--max-mb 50]
   bench-scan.py space --v1 <url> --v1-key env:K1 --v0 <url> --v0-key env:K0
                       [--space <slug|space_slug>] [--questions 20] [--top-k 5] [--runs 3] [--out <目錄>]
 
@@ -294,6 +299,134 @@ def cmd_discover(args):
         log(f"  ⚠ {n}")
     ok = values.get("V1_KEY", ("", ""))[0] and values.get("V0_KEY", ("", ""))[0]
     return 0 if ok else 1
+
+
+# ================================================================ fetch
+
+FETCH_EXTS = ("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "html", "htm", "csv")
+# 在 kb-worker-light 裡跑：只讀 Docmost 資料庫，路徑經 LocalAttachmentStorage.resolve 擋穿越
+FETCH_NODE = r"""
+const { config } = await import('/app/src/config.mjs');
+const { getDocmostPool, closePools } = await import('/app/src/db/pool.mjs');
+const { LocalAttachmentStorage } = await import('/app/src/sources/storage.mjs');
+const root = config.docmostStorageRoot;
+const st = root ? new LocalAttachmentStorage({ root }) : null;
+const { rows } = await getDocmostPool().query(`
+  SELECT s.slug, s.name AS space_name, a.id, a.file_name, a.file_path, a.file_size, a.file_ext
+    FROM attachments a JOIN pages p ON p.id = a.page_id JOIN spaces s ON s.id = p.space_id
+   WHERE a.deleted_at IS NULL AND p.deleted_at IS NULL`);
+const out = rows.map((r) => {
+  let path = null;
+  try { path = st ? st.resolve(r.file_path) : null; } catch { path = null; }
+  const ext = String(r.file_ext || String(r.file_name).split('.').pop() || '').replace(/^\./, '').toLowerCase();
+  return { space: r.slug, spaceName: r.space_name, id: r.id, name: r.file_name, size: Number(r.file_size) || 0, ext, path };
+});
+await closePools();
+console.log('@@FETCH@@' + JSON.stringify({ root: root || null, rows: out }));
+process.exit(0);
+"""
+
+
+def kb_worker(cs):
+    for c in cs:
+        if labels_of(c).get("com.docker.compose.service") == "kb-worker-light":
+            return c.get("Name", "").lstrip("/")
+    return None
+
+
+def sample(items, n):
+    """依大小排序後平均抽 n 個：大檔小檔都有。"""
+    items = sorted(items, key=lambda x: (x["size"], x["name"]))
+    if len(items) <= n:
+        return items
+    step = len(items) / n
+    return [items[int(i * step)] for i in range(n)]
+
+
+def safe_name(name, used):
+    base = os.path.basename(str(name).replace("\\", "/")) or "file"
+    base = re.sub(r"[\x00-\x1f]", "_", base)
+    cand, i = base, 1
+    while cand in used or cand == "questions.txt":
+        stem, ext = os.path.splitext(base)
+        cand, i = f"{stem}_{i}{ext}", i + 1
+    used.add(cand)
+    return cand
+
+
+def cmd_fetch(args):
+    try:
+        cs = containers()
+    except (OSError, RuntimeError) as e:
+        print(f"✗ 讀不到 docker：{e}", file=sys.stderr)
+        return 1
+    ctr = kb_worker(cs)
+    if not ctr:
+        print("✗ 找不到 kb-stack 的 kb-worker-light 容器（它掛著 Docmost 的附件）", file=sys.stderr)
+        return 1
+    raw = docker("exec", "-w", "/app", ctr, "node", "--input-type=module", "-e", FETCH_NODE)
+    line = next((x for x in raw.splitlines() if x.startswith("@@FETCH@@")), None)
+    if not line:
+        print(f"✗ kb-worker-light 沒有回傳附件清單：{raw[-500:]}", file=sys.stderr)
+        return 1
+    data = json.loads(line[len("@@FETCH@@"):])
+    if not data.get("root"):
+        print("✗ kb-stack 沒有設 DOCMOST_STORAGE_ROOT，讀不到附件檔案", file=sys.stderr)
+        return 1
+    limit = args.max_mb * 1048576
+    rows = [r for r in data["rows"] if r["ext"] in FETCH_EXTS and r["path"] and 0 < r["size"] <= limit]
+    by = {}
+    for r in rows:
+        by.setdefault(r["space"], []).append(r)
+    if args.space:
+        slug = args.space[len("space_"):] if args.space.startswith("space_") else args.space
+        if slug not in by:
+            print(f"✗ 空間 {slug} 沒有可用的附件（{', '.join(FETCH_EXTS)}，≤ {args.max_mb} MB）", file=sys.stderr)
+            return 1
+        why = "指定"
+    else:
+        if not by:
+            print("✗ Docmost 裡沒有可用的附件", file=sys.stderr)
+            return 1
+        slug = max(by, key=lambda k: (len(by[k]), sum(x["size"] for x in by[k])))
+        why = f"{len(by)} 個空間裡附件最多的"
+    files = by[slug]
+    pick = {"complex-pdf": sample([x for x in files if x["ext"] == "pdf"], args.max),
+            "general": sample([x for x in files if x["ext"] != "pdf"], args.max)}
+    log(f"空間 {slug}（{files[0].get('spaceName') or ''}，{why}）：可用附件 {len(files)} 份，"
+        f"抽 PDF {len(pick['complex-pdf'])}、其他 {len(pick['general'])} 份")
+
+    # 舊的測試檔搬到 old-<時間>/，不刪
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for cat in pick:
+        d = os.path.join(args.out, cat)
+        os.makedirs(d, exist_ok=True)
+        old = [n for n in os.listdir(d) if n != "questions.txt" and os.path.isfile(os.path.join(d, n))]
+        if old:
+            dst = os.path.join(args.out, f"old-{stamp}", cat)
+            os.makedirs(dst, exist_ok=True)
+            for n in old:
+                os.rename(os.path.join(d, n), os.path.join(dst, n))
+            log(f"  {cat}/ 原有 {len(old)} 份搬到 {dst}")
+    manifest = {"space": slug, "why": why, "fetched_at": stamp, "files": []}
+    failed = 0
+    for cat, items in pick.items():
+        used = set()
+        for r in items:
+            name = safe_name(r["name"], used)
+            dest = os.path.join(args.out, cat, name)
+            try:
+                docker("cp", f"{ctr}:{r['path']}", dest)
+            except RuntimeError as e:
+                failed += 1
+                log(f"  ✗ {r['name']}：{e}")
+                continue
+            manifest["files"].append({"category": cat, "file": name, "attachment_id": r["id"], "bytes": r["size"]})
+    with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=2)
+    n = len(manifest["files"])
+    log(f"複製 {n} 份到 {args.out}（清單 manifest.json）" + (f"，{failed} 份失敗" if failed else ""))
+    return 0 if n else 1
 
 
 # ================================================================ space
@@ -582,6 +715,11 @@ def main(argv=None):
     d = sub.add_parser("discover")
     d.add_argument("--write")
     d.add_argument("--template", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench.conf.example"))
+    f = sub.add_parser("fetch")
+    f.add_argument("--out", required=True)
+    f.add_argument("--space")
+    f.add_argument("--max", type=int, default=20)
+    f.add_argument("--max-mb", type=int, default=50)
     s = sub.add_parser("space")
     for k in ("--v1", "--v1-key", "--v0", "--v0-key"):
         s.add_argument(k, required=True)
@@ -592,7 +730,7 @@ def main(argv=None):
     s.add_argument("--out")
     args = ap.parse_args(argv)
     try:
-        return cmd_discover(args) if args.action == "discover" else cmd_space(args)
+        return {"discover": cmd_discover, "fetch": cmd_fetch, "space": cmd_space}[args.action](args)
     except RuntimeError as e:
         print(f"✗ {e}", file=sys.stderr)
         return 1
