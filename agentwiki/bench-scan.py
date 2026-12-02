@@ -306,9 +306,10 @@ def cmd_discover(args):
 FETCH_EXTS = ("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "html", "htm", "csv")
 # 在 kb-worker-light 裡跑：只讀 Docmost 資料庫，路徑經 LocalAttachmentStorage.resolve 擋穿越
 FETCH_NODE = r"""
-const { config } = await import('/app/src/config.mjs');
-const { getDocmostPool, closePools } = await import('/app/src/db/pool.mjs');
-const { LocalAttachmentStorage } = await import('/app/src/sources/storage.mjs');
+const R = process.env.KB_APP_ROOT || '/app';
+const { config } = await import(`${R}/src/config.mjs`);
+const { getDocmostPool, closePools } = await import(`${R}/src/db/pool.mjs`);
+const { LocalAttachmentStorage } = await import(`${R}/src/sources/storage.mjs`);
 const root = config.docmostStorageRoot;
 const st = root ? new LocalAttachmentStorage({ root }) : null;
 const { rows } = await getDocmostPool().query(`
@@ -322,9 +323,21 @@ const out = rows.map((r) => {
   return { space: r.slug, spaceName: r.space_name, id: r.id, name: r.file_name, size: Number(r.file_size) || 0, ext, path };
 });
 await closePools();
-console.log('@@FETCH@@' + JSON.stringify({ root: root || null, rows: out }));
-process.exit(0);
+// ★ 不能 console.log 後馬上 process.exit：stdout 是 pipe 時寫入是非同步的，
+//   超過 pipe 緩衝（約 64KB）的部分會被截掉。等寫完再結束。
+await new Promise((resolve) => process.stdout.write('@@FETCH@@' + JSON.stringify({ root: root || null, rows: out }) + '\n', resolve));
 """
+
+
+def parse_fetch_output(raw):
+    """kb-worker 的輸出 → 附件清單；前面可能夾著日誌行。截斷或沒有標記時丟出看得懂的錯誤。"""
+    line = next((x for x in raw.splitlines() if x.startswith("@@FETCH@@")), None)
+    if not line:
+        raise RuntimeError(f"kb-worker-light 沒有回傳附件清單：{raw[-500:]}")
+    try:
+        return json.loads(line[len("@@FETCH@@"):])
+    except ValueError as e:
+        raise RuntimeError(f"附件清單不完整（{len(line)} 字元，可能被截斷）：{e}") from e
 
 
 def kb_worker(cs):
@@ -365,11 +378,7 @@ def cmd_fetch(args):
         print("✗ 找不到 kb-stack 的 kb-worker-light 容器（它掛著 Docmost 的附件）", file=sys.stderr)
         return 1
     raw = docker("exec", "-w", "/app", ctr, "node", "--input-type=module", "-e", FETCH_NODE)
-    line = next((x for x in raw.splitlines() if x.startswith("@@FETCH@@")), None)
-    if not line:
-        print(f"✗ kb-worker-light 沒有回傳附件清單：{raw[-500:]}", file=sys.stderr)
-        return 1
-    data = json.loads(line[len("@@FETCH@@"):])
+    data = parse_fetch_output(raw)
     if not data.get("root"):
         print("✗ kb-stack 沒有設 DOCMOST_STORAGE_ROOT，讀不到附件檔案", file=sys.stderr)
         return 1
