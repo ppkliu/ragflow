@@ -74,11 +74,11 @@ cd /opt/AgentWiki/ragflow/ragflow-prod-v1.0.0
 
 ```bash
 ./bench-compare.sh space                    # 自動挑空間
-./bench-compare.sh space --space <slug>     # 指定空間（slug，或 space_<slug>）
+./bench-compare.sh space --space <slug>     # 指定空間（slug、space_<slug>，或兩版都有的任何 dataset 名稱）
 ./bench-compare.sh space --questions 40     # 從幾份附件出題，預設 20 份
 ```
 
-1. **挑空間**：在兩版都有附件的 `space_*` dataset 裡，挑舊版附件最多的那個；附件數一樣時，比 chunk 數。只有 kb-stack 建的 `space_*` 才會被選，其他程式的 dataset 不會。
+1. **挑空間**：在兩版都有附件的 `space_*` dataset 裡，挑舊版附件最多的那個；附件數一樣時，比 chunk 數。兩版沒有共同的 `space_*` 時，改挑兩版都有、文件最多的其他 dataset，例如用 `migrate-datasets.py` 搬過去的那些。暫用的 `kbbench_*`、`kbstack_*` 不列入。
 2. **比解析**：兩邊的附件用檔名加大小配對，比較每一份的伺服器解析時間、成功與否、chunk 數。報告會列出總比值、逐份比值的中位數、依副檔名的統計，以及 1.0 還缺哪些附件。
 3. **比檢索**：從舊版每份附件最長的 chunk 自動出兩種題目：
    - 原文片段（verbatim）：看文字有沒有正確抽出來，例如 OCR、表格。
@@ -92,6 +92,15 @@ cd /opt/AgentWiki/ragflow/ragflow-prod-v1.0.0
 ```bash
 cd <kb-stack> && ./scripts/ragflow-migrate.sh switch && ./scripts/ragflow-migrate.sh pilot --space <slug>
 ```
+
+**顯示「找不到兩版都有文件的 dataset」時**，`space` 會列出兩邊各自的 key 看得到哪些 dataset，可以照下表判斷原因：
+
+| 看到的情況 | 原因與處理 |
+|---|---|
+| 舊版列出的 dataset 裡沒有任何 `space_*` | kb-stack 建的 dataset，只有建立它的那個帳號看得到。確認設定檔的 `V0_KEY` 就是 kb-stack 容器裡的 `RAGFLOW_API_KEY`：`docker exec <kb-worker-light 容器> printenv KB_DEEP_PARSE_BACKEND RAGFLOW_BASE_URL RAGFLOW_API_KEY`。如果 `KB_DEEP_PARSE_BACKEND` 不是 `ragflow`，或 `RAGFLOW_BASE_URL` 指向別台，這台舊版本來就不會有 kb-stack 的空間 |
+| 舊版有 `space_*`，1.0 沒有 | 還沒讓 kb-stack 用 1.0 解析過。可以跑上面的 `switch` 加 `pilot`，或打開 kb-stack 的鏡像 `RAGFLOW_MIRROR_BASE_URL`。也可能是 1.0 的 key 屬於別的帳號 |
+| 兩邊都是空的，或都只有別人的 dataset | 兩把 key 都不是 kb-stack 用的帳號，重跑 `setup`，或手動改 key |
+| 只想比其他程式的 dataset | 用 `--space <dataset 名稱>`，兩版都要有同名的 dataset |
 
 kb-stack 重新解析時，舊版的文件會留在舊版裡（kb-stack 只刪新版那邊的舊文件），所以兩版都有同一批附件可以比。
 
