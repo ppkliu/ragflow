@@ -34,6 +34,7 @@ samples.csv（資源取樣，可以丟進試算表畫圖）。
 """
 import argparse
 import csv
+import html
 import json
 import mimetypes
 import os
@@ -229,11 +230,18 @@ def chunk_text(c):
     return ""
 
 
+def plain(text):
+    """去掉 HTML 標記與實體、壓縮空白。1.0 解析 PDF 的表格會變成 <table><tr><td>…，
+    直接拿來出題或比對，題目就成了標記碎片，而且同一段內容在另一版可能不是 HTML。"""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", text or ""))
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def first_hit(chunks, terms, top_k):
-    """第幾個 chunk 命中（1 起算）；沒命中回 None。比對忽略大小寫與空白。"""
-    norm = [t.lower().replace(" ", "") for t in terms]
+    """第幾個 chunk 命中（1 起算）；沒命中回 None。比對忽略大小寫、空白與 HTML 標記。"""
+    norm = [plain(t).lower().replace(" ", "") for t in terms]
     for i, c in enumerate(chunks[:top_k], 1):
-        text = chunk_text(c).lower().replace(" ", "")
+        text = plain(chunk_text(c)).lower().replace(" ", "")
         if any(t in text for t in norm):
             return i
     return None
@@ -252,7 +260,7 @@ def auto_questions(api, ds_id, docs, n):
         except RuntimeError:
             continue
         chunks = (data or {}).get("chunks") or []
-        text = re.sub(r"\s+", " ", max((chunk_text(c) for c in chunks), key=len, default="")).strip()
+        text = max((plain(chunk_text(c)) for c in chunks), key=len, default="")
         if len(text) < 30:
             continue
         mid = len(text) // 2
@@ -278,6 +286,7 @@ def run_target(t, files, args, stamp):
         time.sleep(min(args.interval * 2, 10))  # 先記幾筆閒置基準
 
     ds_id = None
+    phase = "建立 dataset"
     try:
         # 1) dataset：方言偵測錯時換另一種欄位重送一次（同 kb-stack）
         name = f"kbbench_{t['name']}_{stamp}"
@@ -294,6 +303,7 @@ def run_target(t, files, args, stamp):
         log(f"   dataset {name}（{ds_id}）")
 
         # 2) 上傳
+        phase = "上傳"
         if sampler:
             sampler.phase = "upload"
         t_up = time.monotonic()
@@ -319,24 +329,41 @@ def run_target(t, files, args, stamp):
             raise RuntimeError("沒有任何檔案上傳成功")
 
         # 3) 解析
+        phase = "觸發解析"
         if sampler:
             sampler.phase = "parse"
         t_parse = time.monotonic()
-        st, p = api.call("POST", f"/api/v1/datasets/{ds_id}/chunks", {"document_ids": list(docs)})
+        try:
+            st, p = api.call("POST", f"/api/v1/datasets/{ds_id}/chunks", {"document_ids": list(docs)}, timeout=600)
+        except OSError as e:
+            # 伺服器忙到沒回應時，解析可能其實已經排進去了：照樣輪詢，沒開始的會在逾時時記下
+            st, p = 200, {"code": 0}
+            res["errors"].append(f"觸發解析時 HTTP 沒有回應（{e}），繼續輪詢狀態")
+            log(f"   ⚠ 觸發解析沒有回應（{e}），繼續輪詢")
         if st == 404:  # 更早期 0.x 只有逐檔端點
             for d in docs:
                 api.ok("POST", f"/api/v1/datasets/{ds_id}/documents/{d}/parse", {}, what="觸發解析")
         elif st >= 400 or p.get("code") != 0:
             raise RuntimeError(f"觸發解析失敗：HTTP {st} {p.get('message')}")
 
+        phase = "等待解析"
         deadline = t_parse + args.timeout
         last_report = time.monotonic()
+        poll_errors = 0
         while True:
             pending = 0
             page = 1
             while True:
-                data = api.ok("GET", f"/api/v1/datasets/{ds_id}/documents?page={page}&page_size=100",
-                              what="查詢文件狀態")
+                # 解析中的伺服器常常忙到查詢逾時：一次查不到不算失敗，記下來、到期限前繼續查
+                try:
+                    data = api.ok("GET", f"/api/v1/datasets/{ds_id}/documents?page={page}&page_size=100",
+                                  what="查詢文件狀態")
+                except (OSError, RuntimeError) as e:
+                    poll_errors += 1
+                    if poll_errors in (1, 5) or poll_errors % 20 == 0:
+                        log(f"   ⚠ 查詢狀態失敗（第 {poll_errors} 次）：{e}；繼續等")
+                    data = None
+                    break
                 rows = data if isinstance(data, list) else (data or {}).get("docs", [])
                 for d in rows:
                     item = docs.get(d.get("id"))
@@ -358,6 +385,7 @@ def run_target(t, files, args, stamp):
                 if len(rows) < 100:
                     break
                 page += 1
+            res["poll_errors"] = poll_errors
             unseen = sum(1 for i in docs.values() if "state" not in i)
             if unseen == 0:
                 break
@@ -374,6 +402,7 @@ def run_target(t, files, args, stamp):
         log(f"   解析結束，{res['parse_wall_s']}s")
 
         # 4) 檢索：延遲（每題問 retrieval_runs 次）與命中（第一次的結果）
+        phase = "檢索"
         questions = load_questions(args)
         if not questions and getattr(args, "auto_questions", 0):
             # 第一個 target 出題，之後的 target 用同一份，才比得起來
@@ -388,9 +417,12 @@ def run_target(t, files, args, stamp):
             for q, terms in questions:
                 for run in range(args.retrieval_runs):
                     t1 = time.monotonic()
-                    st, p = api.call("POST", "/api/v1/retrieval",
-                                     {"question": q, "dataset_ids": [ds_id], "top_k": max(args.top_k, 30),
-                                      "page_size": args.top_k})
+                    try:
+                        st, p = api.call("POST", "/api/v1/retrieval",
+                                         {"question": q, "dataset_ids": [ds_id], "top_k": max(args.top_k, 30),
+                                          "page_size": args.top_k})
+                    except OSError as e:
+                        st, p = 0, {"message": f"HTTP 沒有回應：{e}"}
                     ms = round((time.monotonic() - t1) * 1000)
                     data = p.get("data") or {}
                     chunks = data.get("chunks", []) if isinstance(data, dict) else []
@@ -408,8 +440,10 @@ def run_target(t, files, args, stamp):
             log(f"   冷卻 {args.cooldown}s（記錄解析後的資源）")
             time.sleep(args.cooldown)
     except Exception as e:
-        res["errors"].append(str(e))
-        log(f"   ✗ {e}")
+        # 標出是哪一步：只寫「timed out」看不出是上傳、解析還是檢索出問題
+        why = f"{phase}：{e}" + ("（HTTP 逾時，伺服器可能忙到沒有回應）" if isinstance(e, TimeoutError) else "")
+        res["errors"].append(why)
+        log(f"   ✗ {why}")
     finally:
         if sampler:
             sampler.stop_evt.set()

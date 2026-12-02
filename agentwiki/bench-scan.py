@@ -383,7 +383,9 @@ def cmd_fetch(args):
         print("✗ kb-stack 沒有設 DOCMOST_STORAGE_ROOT，讀不到附件檔案", file=sys.stderr)
         return 1
     limit = args.max_mb * 1048576
-    rows = [r for r in data["rows"] if r["ext"] in FETCH_EXTS and r["path"] and 0 < r["size"] <= limit]
+    # ~$ 開頭是 Office 開檔時留下的鎖定檔（不是文件，兩版都會解析失敗）；. 開頭是隱藏檔
+    rows = [r for r in data["rows"] if r["ext"] in FETCH_EXTS and r["path"] and 0 < r["size"] <= limit
+            and not os.path.basename(str(r["name"])).startswith(("~$", "."))]
     by = {}
     for r in rows:
         by.setdefault(r["space"], []).append(r)
