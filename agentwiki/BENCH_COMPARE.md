@@ -5,6 +5,54 @@
 - **`space`：比較 kb-stack 最大的空間，不上傳任何檔案。** 直接讀兩版已經解析好的同一個空間，比較解析時間、chunk 數，並自動出題比較檢索。
 - **`run`：拿一批測試檔，分「一般文件」和「複雜 PDF（版面、表格）」兩類比較。** 會建暫用 dataset，跑完刪除。
 
+## 測試目的：驗證 1.0 官方宣稱的改進，找出兩版各自的優劣
+
+### 1.0 官方宣稱比 0.2x 改進的地方
+
+以下整理自 RAGFlow 官方的 release notes 與部落格（查證日期 2026-12-02）。**這些都是官方自己公布的數字，沒有找到第三方的實測**，所以才需要用我們自己的附件量一次。
+
+| 項目 | 官方說法 | 跟我們的用法有沒有關係 |
+|---|---|---|
+| 後端架構 | Python 改用 Go 重寫 | 間接有關，以下各項都來自這次重寫 |
+| image 大小、啟動時間 | image 約小 10 倍，啟動約快 10 倍 | 有關，影響部署與更新；這組測試**不量**，見最後一欄 |
+| 一般文件解析 | 改用 Rust 函式庫，**快一個數量級以上**（> 10 倍） | 有關，Word、Excel、PowerPoint、文字檔附件 |
+| 複雜 PDF（版面分析、表格） | DeepDoc 改用 Go 重寫，**沒有給倍數** | 有關，這是 kb-stack 附件的主力 |
+| 並行能力 | 約 **100 倍** | 對直接查 RAGFlow 的其他 agent 工具有影響；kb-stack 只拿 RAGFlow 解析，不走它的查詢 |
+| 查詢延遲、記憶體用量 | 有明顯改善，沒有給倍數 | 有關 |
+| metadata 過濾 | 下推到 Infinity 引擎，檢索更快 | **目前無關**：我們的 1.0 用的是 Elasticsearch（`ragflow-v100-es01-1`），不是 Infinity |
+| 穩定性 | 修正大檔解析時伺服器卡住的問題 | 有關，0.24 曾有附件解析失敗 |
+| 其他 | Agentic Chat；對話紀錄存 token 用量與耗時；FRAMES 多跳問答 91%（自報） | 跟 kb-stack 無關 |
+| 硬體 | DeepDoc 的版面分析、OCR、表格辨識都用 CPU 推論 | 兩版要在同一台機器比，數字才有意義；正式機兩版本來就都只用 CPU |
+| 升級方式 | 0.x 升 1.0 **不可逆** | 所以我們採兩版並存、搬資料，不原地升級 |
+
+來源：
+- [RAGFlow Releases](https://ragflow.io/docs/release_notes)
+- [Release v1.0.0 · infiniflow/ragflow](https://github.com/infiniflow/ragflow/releases/tag/v1.0.0)
+- [Rewriting a Million Lines of Code in Go: The RAGFlow 1.0 Rebuild](https://ragflow.io/blog/rewriting-a-million-lines-of-code-in-go-the-ragflow-1.0-rebuild)
+- [RAGFlow 1.0: What's New and How to Upgrade from 0.x](https://blog.elest.io/ragflow-1-0-whats-new-and-how-to-upgrade-from-0-x/)
+
+### 每個測試項比的是什麼
+
+| 測試項（`summary.md` 的列） | 比的是哪一方面 | 對應的官方說法 | 怎麼看出優劣 |
+|---|---|---|---|
+| 解析成功 | 穩定性：同一批附件，哪一版解析失敗比較少 | 大檔不再卡住 | 1.0 的成功數不能比 0.26 少；有失敗看 `report.md` 的錯誤訊息 |
+| 一般文件：單份解析時間、MB/分 | 一般文件的解析速度 | Rust 函式庫快 10 倍以上 | 比值接近 0.1 代表官方說法成立；在 0.5 以上表示我們的附件沒有那麼大的差距 |
+| 複雜 PDF：單份解析時間、MB/分 | PDF 版面、表格、OCR 的解析速度 | DeepDoc Go 重寫（沒給倍數） | 這一項沒有官方數字，**量出來的就是答案**；也決定全量重新解析要跑多久 |
+| 全部解析完成（牆鐘） | 整批的處理能力，包含排隊與並行 | 並行與解析速度 | 跟單份時間一起看：單份差不多、牆鐘比較短，代表並行處理比較好 |
+| chunks | 切法有沒有改變 | 沒有對應，屬於品質檢查 | 比值在 0.5–2 之間算正常；差很多時看是哪幾份，PDF 的表格切壞時這裡最明顯 |
+| 檢索命中率、第一名命中、MRR | 解析品質加檢索：抽出的文字找不找得回來 | 沒有對應，屬於品質檢查 | 1.0 不應該比 0.26 明顯低（例如掉超過 5 個百分點）；看的時候注意下面的「自動出題偏差」 |
+| 檢索延遲（平均、p95） | 單一查詢的回應速度 | 查詢延遲改善 | 比值 < 1 代表 1.0 比較快。**這是單一連線**，不是官方說的 100 倍並行 |
+| 整組記憶體尖峰、各容器 CPU | 資源用量：機器撐不撐得住 | 記憶體用量改善 | 扣掉閒置基準後比較；決定全量搬移時要不要錯開其他服務 |
+| 依副檔名的每 MB 秒數 | 哪一類檔案進步或退步 | 一般文件 vs 複雜 PDF 的差別 | 乘上 kb-stack `ragflow-migrate.sh plan` 列出的總 MB，就能估算全量要跑多久 |
+
+**判斷的參考**（建議值，依需要調整）：時間類比值 < 0.8 算 1.0 明顯較快，0.8–1.2 算差不多，> 1.2 算 1.0 比較慢；命中率差 5 個百分點以內算持平。
+
+**這組測試量不到的官方說法**，需要另外確認：
+- image 大小與啟動時間：`docker images` 看大小；`docker restart <容器>` 後計時，看多久能回應 API。
+- 100 倍並行：要另外做多連線壓測，目前的工具只量單一連線的延遲。
+- Infinity 的 metadata 過濾：我們用 Elasticsearch，不適用。
+- Agentic Chat：跟 kb-stack 無關。
+
 ## 〇、正式機快速開始
 
 ### 要部署哪些檔案、放在哪裡
@@ -69,6 +117,65 @@ cd /opt/AgentWiki/ragflow/ragflow-prod-v1.0.0
   - 檢索延遲與命中率、記憶體尖峰
   - **依副檔名**列出平均秒數、最長秒數、每 MB 秒數
 - 每 MB 秒數乘上 kb-stack `ragflow-migrate.sh plan` 列出的總 MB，就能估算全量要跑多久。
+
+### 用 kb-stack 附件比較兩版（`fetch` + `run`）
+
+兩版都在同一台主機時，用這個方式比較，最接近真實情況：用的是真實附件、同一台機器、同一份題目。
+
+```bash
+cd /opt/AgentWiki/ragflow/ragflow-prod-v1.0.0
+./bench-compare.sh check                    # 1.0 和 0.26 兩段都要 ✓ key 有效
+./bench-compare.sh fetch --max 5            # 先試跑：每類 5 份
+./bench-compare.sh run all                  # 試跑，確認流程沒有錯誤
+./bench-compare.sh fetch                    # 正式：每類 20 份（舊檔搬到 old-<時間>/）
+nohup ./bench-compare.sh run all --twice > ~/bench-run.log 2>&1 &
+tail -f ~/bench-run.log                     # Ctrl+C 只停止觀看，不會中斷測試
+./bench-compare.sh report
+```
+
+**架構與流程：**
+
+```text
+kb-worker-light 容器（kb-stack）
+  │ ① fetch：讀 Docmost 資料庫與附件 storage（唯讀），挑附件最多的空間
+  │    依大小平均抽樣：PDF → complex-pdf/，其他 → general/（每類 20 份）
+  ▼ docker cp
+/opt/AgentWiki/shared/ragflow-bench/files/{general,complex-pdf}/ + manifest.json
+  │ ② run all --twice：每一類各跑一次 bench.py，一次只測一版
+  ▼
+1.0（例如 :19385）                               0.26（例如 :19380）
+  建暫用 dataset kbbench_v100_*                 建暫用 dataset kbbench_v026_*
+  上傳 → 觸發解析 → 輪詢到全部完成              同一批檔案、同樣流程
+  自動出題 → 檢索（每題問 5 次）                用同一份題目檢索
+  背景 docker stats 記 CPU 和記憶體             記 0.26 的容器
+  刪除暫用 dataset                              刪除暫用 dataset
+  │
+  ▼ 第二輪 -reversed：同樣流程，但先跑 0.26、再跑 1.0
+summary.md（兩類 × 兩版 × 兩輪，附比值）＋ 各類 report.md
+```
+
+**目的**：用真實附件，在同樣條件下量出 1.0 比 0.26 快多少、吃多少資源、檢索有沒有變差。這是後面幾件事的依據：決定要不要全量搬、估算全量要跑多久、判斷機器撐不撐得住。各測試項比的是什麼，見上面的「每個測試項比的是什麼」。
+
+**為什麼這樣設計：**
+
+| 設計 | 原因 |
+|---|---|
+| 一次只跑一版 | 兩版在同一台，同時跑會互搶 CPU，數字就不準 |
+| 同一批檔案、同一份題目 | 兩版的差異才只來自 RAGFlow 本身 |
+| `--twice` 對調順序 | 排除先跑、後跑造成的影響，例如快取、暖機、背景負載 |
+| 跑完刪掉暫用 dataset | 不影響兩台原本的資料，也不影響正在查 RAGFlow 的其他程式 |
+| 測試檔從 kb-stack 取 | 不用手動挑檔；抽到的就是知識庫實際會處理的附件 |
+
+**判讀時要注意的兩個限制：**
+
+1. **自動出題會偏向出題的那一版。** 沒有 `questions.txt` 時，題目是從「第一個跑的版本」解析出來的原文裡取的：
+   - 正常順序先跑 1.0，題目來自 1.0 的文字，1.0 比較容易找回原文。
+   - `-reversed` 先跑 0.26，題目來自 0.26，偏差方向剛好相反。
+
+   所以**命中率要看兩輪的平均**，或自己寫 `questions.txt`（第五節），不能只看其中一輪。延遲與解析時間不受這個影響。
+2. **`fetch` 用副檔名分類。** 只要是 PDF 都放進 `complex-pdf/`，其中也有純文字的 PDF。所以「複雜 PDF」那一欄其實是「所有 PDF」的數字。真正的掃描檔、表格檔，要看各類 `report.md` 裡逐份的秒數；或者自己挑檔案放進 `complex-pdf/`，取代 `fetch` 抽到的檔案。
+
+**時間與負載**：40 份附件、兩版、兩輪，總共要解析四輪，大約一到兩小時，掃描檔最慢。測試期間主機的 CPU 負載高，建議在離峰時段跑，並先確認沒有搬移排程正在執行。
 
 ### 三個指令
 
@@ -226,6 +333,9 @@ BENCH_FILES=/opt/AgentWiki/shared/ragflow-bench/files
 - 設定檔裡有 key，權限保持 600，也不要放進 git。repo 裡的 `agentwiki/bench.conf` 已經列在 `.gitignore`。
 
 ## 四、操作步驟
+
+這一節是在**開發機**上、用**手動挑選的測試檔**跑的步驟，路徑是 ragflow repo 的 `agentwiki/`。
+正式機的腳本在 `/opt/AgentWiki/ragflow/ragflow-prod-v1.0.0/`，指令一樣，只是不用加 `agentwiki/`；要用 kb-stack 附件當測試檔，見第〇節的「用 kb-stack 附件比較兩版」。
 
 ```bash
 cd /path/to/AgentWiki/ragflow
