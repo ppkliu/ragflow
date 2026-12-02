@@ -41,6 +41,35 @@
 | 報告 | `/opt/AgentWiki/shared/ragflow-bench/reports/<時間>/` |
 | 測試檔（`run` 才用得到） | `/opt/AgentWiki/shared/ragflow-bench/files/{general,complex-pdf}/` |
 
+### 只測 1.0（舊版不在這台，或還不需要比較時）
+
+不需要舊版的網址或 key，也不用手動準備測試檔，三個指令就能產出 1.0 效能報表：
+
+```bash
+cd /opt/AgentWiki/ragflow/ragflow-prod-v1.0.0
+./bench-compare.sh setup                # 找出 1.0 的網址與 key。沒找到舊版只會警告，不影響 1.0
+./bench-compare.sh fetch                # 從 kb-stack 取附件最多的空間的附件當測試檔
+./bench-compare.sh solo all --twice     # 只測 1.0：解析、吞吐量、CPU 和記憶體、檢索；--twice 同條件再跑一次
+```
+
+**`fetch` 怎麼取檔：**
+- 透過 kb-stack 的 `kb-worker-light` 容器讀 Docmost 資料庫，以及它掛載的附件 storage。用的都是 image 裡原本就有的程式，**不必重建 image**。
+- 挑出附件最多的空間；要指定空間就加 `--space <slug>`。
+- PDF 放到 `complex-pdf/`，其他格式（Word、Excel、PowerPoint、文字）放到 `general/`。
+- 每類依檔案大小平均抽 20 份（`--max`），超過 50 MB 的不取（`--max-mb`）。
+- 用 `docker cp` 複製到 `BENCH_FILES` 底下，清單寫在 `manifest.json`。原本就在目錄裡的測試檔會搬到 `old-<時間>/`，不會刪除。
+- **只讀**：不改 Docmost 或 kb-stack 的任何資料，也不上傳到任何 RAGFlow。
+
+**`solo` 量什麼：**
+- 只對 1.0 上傳測試檔，建的是暫用 dataset，跑完就刪除。
+- 沒有 `questions.txt` 時，會從解析出來的 chunks 自動出 10 題（`AUTO_QUESTIONS`），量檢索「找不找得回原文」。
+- 總表 `summary.md` 的標題是「RAGFlow 1.0 效能報表」，內容包括：
+  - 測試檔來自哪個空間
+  - 各類別的解析成功數、牆鐘時間、單份解析時間的平均與 p95、吞吐量 MB/分、chunk 數
+  - 檢索延遲與命中率、記憶體尖峰
+  - **依副檔名**列出平均秒數、最長秒數、每 MB 秒數
+- 每 MB 秒數乘上 kb-stack `ragflow-migrate.sh plan` 列出的總 MB，就能估算全量要跑多久。
+
 ### 三個指令
 
 ```bash
