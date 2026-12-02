@@ -389,6 +389,22 @@ class SpaceTest(CompareTest):
         self.assertEqual((ds0["name"], ds1["name"]), ("space_b", "space_b"))
         ds0, ds1, _ = scan.pick_space(d0, [], None)
         self.assertEqual((ds0["name"], ds1), ("space_b", None))
+        # 沒有共同的 space_*：退一步用兩版都有的其他 dataset，不用暫用的
+        d0 = [{"name": "tool_x", "document_count": 3}, {"name": "kbbench_v1", "document_count": 99}]
+        d1 = [{"name": "tool_x", "document_count": 3}, {"name": "kbbench_v1", "document_count": 99}]
+        ds0, ds1, why = scan.pick_space(d0, d1, None)
+        self.assertEqual((ds0["name"], ds1["name"]), ("tool_x", "tool_x"))
+        self.assertIn("沒有共同的 kb-stack 空間", why)
+        ds0, _, _ = scan.pick_space(d0, d1, "tool_x")
+        self.assertEqual(ds0["name"], "tool_x", "--space 也收完整的 dataset 名稱")
+
+    def test_space_with_no_shared_dataset_lists_what_the_keys_see(self):
+        self.v0.seed("other_account_ds", [("a.pdf", "x" * 30, "DONE", 1.0, 1)])
+        code, out = self.sh("space")
+        self.assertEqual(code, 3, out)
+        self.assertIn("舊版", out)
+        self.assertIn("other_account_ds", out)
+        self.assertIn("printenv KB_DEEP_PARSE_BACKEND", out)
 
 
 if __name__ == "__main__":
