@@ -15,7 +15,7 @@
   agentwiki/bench.py --files <測試檔目錄> \\
       --target v100 http://127.0.0.1:19383 <1.0 的 API key> ragflow-v100 \\
       --target v024 http://127.0.0.1:9380  <0.24 的 API key> ragflow_docker \\
-      [--question "某個問題" ...] [--out <輸出目錄>] [--keep]
+      [--question "某個問題" ...] [--questions-file q.txt] [--label 一般文件] [--out <輸出目錄>] [--keep]
 
   --target 名稱 base_url API_key compose_project [embedding 模型]
       compose project 用來找要記錄的容器（docker ps 的 com.docker.compose.project 標籤）。
@@ -23,6 +23,11 @@
   1.0 的 key：/opt/AgentWiki/shared/env/ragflow.env 的 RAGFLOW_KB_API_KEY。
   0.x 的 key：在它的 Web → 個人設定 → API 建一把。
   API_key 寫成 env:變數名 時從環境變數讀（key 不會留在 ps 與 shell history）。
+
+  --questions-file 每行「問題 | 預期字詞1, 字詞2」（# 開頭是註解；沒有 | 就只量延遲）。
+      前 --top-k 個 chunk 裡有任一個包含任一預期字詞就算命中，報表列命中率與 MRR。
+      預期字詞要挑「只出現在答案段落」的詞（數字、型號、專有名詞），否則每題都會命中。
+  兩版都跑同一份 questions-file，延遲與命中率才比得起來；agentwiki/bench-compare.sh 會幫你配好。
 
 輸出（預設 ~/ragflow-bench/<時間>/）：report.md（比較報表）、result.json（原始結果）、
 samples.csv（資源取樣，可以丟進試算表畫圖）。
@@ -43,6 +48,7 @@ import urllib.request
 import uuid
 from datetime import datetime
 
+QUESTIONS_NAME = "questions.txt"   # bench-compare.sh 放題目的檔名，列測試檔時略過
 SUFFIXES = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md",
             ".csv", ".html", ".htm", ".json", ".png", ".jpg", ".jpeg"}
 
@@ -197,6 +203,41 @@ class Sampler(threading.Thread):
 
 # ---------------------------------------------------------------- 一個 target
 
+def load_questions(args):
+    """→ [(問題, [預期字詞...])]。--question 的沒有預期字詞，只量延遲。"""
+    out = [(q, []) for q in (args.question or [])]
+    if args.questions_file:
+        with open(args.questions_file, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                q, _, exp = line.partition("|")
+                terms = [x.strip() for x in exp.replace("，", ",").split(",") if x.strip()]
+                if q.strip():
+                    out.append((q.strip(), terms))
+    return out
+
+
+def chunk_text(c):
+    if not isinstance(c, dict):
+        return ""
+    for k in ("content", "content_with_weight", "text", "content_ltks"):
+        if isinstance(c.get(k), str) and c[k]:
+            return c[k]
+    return ""
+
+
+def first_hit(chunks, terms, top_k):
+    """第幾個 chunk 命中（1 起算）；沒命中回 None。比對忽略大小寫與空白。"""
+    norm = [t.lower().replace(" ", "") for t in terms]
+    for i, c in enumerate(chunks[:top_k], 1):
+        text = chunk_text(c).lower().replace(" ", "")
+        if any(t in text for t in norm):
+            return i
+    return None
+
+
 def run_target(t, files, args, stamp):
     api = Api(t["url"], t["key"])
     res = {"name": t["name"], "url": t["url"], "project": t["project"], "files": [],
@@ -308,19 +349,27 @@ def run_target(t, files, args, stamp):
         res["parse_wall_s"] = round(time.monotonic() - t_parse, 1)
         log(f"   解析結束，{res['parse_wall_s']}s")
 
-        # 4) 檢索延遲
-        if args.question:
+        # 4) 檢索：延遲（每題問 retrieval_runs 次）與命中（第一次的結果）
+        questions = load_questions(args)
+        if questions:
             if sampler:
                 sampler.phase = "retrieval"
-            for q in args.question:
-                for _ in range(args.retrieval_runs):
+            for q, terms in questions:
+                for run in range(args.retrieval_runs):
                     t1 = time.monotonic()
-                    st, p = api.call("POST", "/api/v1/retrieval", {"question": q, "dataset_ids": [ds_id]})
+                    st, p = api.call("POST", "/api/v1/retrieval",
+                                     {"question": q, "dataset_ids": [ds_id], "top_k": max(args.top_k, 30),
+                                      "page_size": args.top_k})
                     ms = round((time.monotonic() - t1) * 1000)
                     data = p.get("data") or {}
-                    hits = len(data.get("chunks", [])) if isinstance(data, dict) else None
-                    res["retrieval"].append({"question": q, "ms": ms, "ok": st < 400 and p.get("code") == 0,
-                                             "hits": hits, "message": p.get("message")})
+                    chunks = data.get("chunks", []) if isinstance(data, dict) else []
+                    item = {"question": q, "ms": ms, "ok": st < 400 and p.get("code") == 0,
+                            "hits": len(chunks), "message": p.get("message"), "run": run}
+                    if run == 0 and terms:
+                        item["expect"] = terms
+                        item["rank"] = first_hit(chunks, terms, args.top_k)
+                        item["top1"] = chunk_text(chunks[0])[:160] if chunks else ""
+                    res["retrieval"].append(item)
 
         # 5) 冷卻：看解析完記憶體有沒有降回來
         if sampler and args.cooldown > 0:
@@ -373,6 +422,8 @@ def summarize(r):
     dur = [float(f["process_duration_s"]) for f in done
            if isinstance(f.get("process_duration_s"), (int, float))]
     ret = [x["ms"] for x in r["retrieval"] if x["ok"]]
+    judged = [x for x in r["retrieval"] if "expect" in x]
+    ranks = [x.get("rank") for x in judged]
     s = {
         "ok": f"{len(done)} / {len(files)}",
         "upload": r.get("upload_s"), "wall": wall,
@@ -382,6 +433,10 @@ def summarize(r):
         "dur_p95": pct(dur, .95), "dur_max": max(dur) if dur else None,
         "chunks": sum(f.get("chunks") or 0 for f in done), "tokens": sum(f.get("tokens") or 0 for f in done),
         "ret_avg": statistics.mean(ret) if ret else None, "ret_p95": pct(ret, .95),
+        "judged": len(judged),
+        "hit": sum(1 for k in ranks if k) / len(judged) if judged else None,
+        "hit1": sum(1 for k in ranks if k == 1) / len(judged) if judged else None,
+        "mrr": sum(1 / k for k in ranks if k) / len(judged) if judged else None,
         "mb": mb,
     }
     # 資源：每個容器的基準 / 解析期間尖峰 / 冷卻結束
@@ -418,7 +473,8 @@ def write_report(results, files, args, out_dir):
     for f in files:
         ext = os.path.splitext(f)[1].lower()
         kinds[ext] = kinds.get(ext, 0) + 1
-    L = [f"# RAGFlow 效能比較（{datetime.now():%Y-%m-%d %H:%M}）", "",
+    title = f"RAGFlow 效能比較{('：' + args.label) if args.label else ''}"
+    L = [f"# {title}（{datetime.now():%Y-%m-%d %H:%M}）", "",
          f"- 測試檔案：{len(files)} 份，共 {total_mb:,.1f} MB（"
          + "、".join(f"{k} {v}" for k, v in sorted(kinds.items())) + "）",
          f"- 解析方法：`{args.chunk_method}`；各 target 依序執行，一次只跑一個",
@@ -437,6 +493,9 @@ def write_report(results, files, args, out_dir):
          lambda r, s: " / ".join(fmt(s[k], " s") for k in ("dur_avg", "dur_p50", "dur_p95", "dur_max"))),
         ("chunks / tokens", lambda r, s: f"{fmt(s['chunks'])} / {fmt(s['tokens'])}"),
         ("檢索延遲 平均 / p95", lambda r, s: f"{fmt(s['ret_avg'], ' ms', 0)} / {fmt(s['ret_p95'], ' ms', 0)}"),
+        (f"**檢索命中率**（top {args.top_k}）/ 第一名命中 / MRR",
+         lambda r, s: ("—" if s["hit"] is None else
+                       f"**{s['hit']:.0%}** / {s['hit1']:.0%} / {s['mrr']:.2f}（{s['judged']} 題）")),
         ("**整組記憶體尖峰**", lambda r, s: "**" + fmt(s["mem_total_peak"], " GiB", 2) + "**"),
     ]
     L += ["## 總覽", "", head, sep]
@@ -463,6 +522,13 @@ def write_report(results, files, args, out_dir):
                      f"| {fmt(f.get('done_at_s'), ' s')} | {fmt(f.get('process_duration_s'), ' s')} "
                      f"| {fmt(f.get('chunks'))} | {str(f.get('message') or '').replace('|', '/')[:120]} |")
         L.append("")
+        judged = [x for x in r["retrieval"] if "expect" in x]
+        if judged:
+            L += [f"### {r['name']}：檢索", "", "| 問題 | 預期字詞 | 命中名次 | 第一名 chunk 開頭 |", "|---|---|---|---|"]
+            for x in judged:
+                L.append(f"| {x['question'][:60]} | {', '.join(x['expect'])[:40]} | {x.get('rank') or '✗'} "
+                         f"| {x.get('top1', '').replace('|', '/').replace(chr(10), ' ')[:80]} |")
+            L.append("")
         if r["errors"]:
             L += ["**錯誤：**", ""] + [f"- {e}" for e in r["errors"]] + [""]
 
@@ -471,6 +537,8 @@ def write_report(results, files, args, out_dir):
           " `process_duration`。並行數不同的版本，牆鐘時間比較有意義。",
           "- 兩邊的解析器設定（0.x 的 DeepDoc、1.0 的 general 管線、並行 worker 數、embedding 模型）"
           "不同時，比較的是「整套預設行為」，不是單一元件。",
+          "- **檢索命中**：前 top-k 個 chunk 有任一個含預期字詞就算命中；MRR 是 1/名次的平均（越接近 1 越前面）。"
+          "兩邊的 embedding 模型不同時，命中率差異也包含 embedding 的差異。",
           "- 閒置記憶體裡的 Elasticsearch 主要是 JVM 啟動時預留的 heap，不代表資料量。",
           "- 另一套 RAGFlow 同時在跑時，它的閒置負載仍在主機上，數字會略受影響。", ""]
     path = os.path.join(out_dir, "report.md")
@@ -489,6 +557,9 @@ def main():
                     metavar="ARG", help="名稱 base_url API_key compose_project [embedding]")
     ap.add_argument("--chunk-method", default="naive", help="解析方法（預設 naive，1.0 的 general 別名）")
     ap.add_argument("--question", action="append", help="量檢索延遲用的問題，可給多次")
+    ap.add_argument("--questions-file", help="每行「問題 | 預期字詞1, 字詞2」，量延遲並判斷命中")
+    ap.add_argument("--top-k", type=int, default=5, help="命中判斷看前幾個 chunk（預設 5）")
+    ap.add_argument("--label", help="報表標題的分類名稱，例如「一般文件」")
     ap.add_argument("--retrieval-runs", type=int, default=5, help="每個問題問幾次（預設 5）")
     ap.add_argument("--interval", type=float, default=5, help="資源取樣間隔秒數（預設 5）")
     ap.add_argument("--poll", type=float, default=3, help="狀態輪詢間隔秒數（預設 3）")
@@ -511,10 +582,13 @@ def main():
         targets.append({"name": t[0], "url": t[1], "key": key, "project": t[3],
                         "embedding": t[4] if len(t) == 5 else None})
 
+    # 題目檔不是測試檔：上傳了會讓每一題都「命中」題目本身
+    qpath = os.path.abspath(args.questions_file) if args.questions_file else None
     if os.path.isdir(args.files):
         files = sorted(os.path.join(args.files, n) for n in os.listdir(args.files)
-                       if os.path.splitext(n)[1].lower() in SUFFIXES
-                       and os.path.isfile(os.path.join(args.files, n)))
+                       if os.path.splitext(n)[1].lower() in SUFFIXES and n != QUESTIONS_NAME
+                       and os.path.isfile(os.path.join(args.files, n))
+                       and os.path.abspath(os.path.join(args.files, n)) != qpath)
     else:
         files = [args.files]
     if not files:
@@ -537,6 +611,10 @@ def main():
         json.dump([{k: v for k, v in r.items() if k != "samples"} for r in results], fh,
                   ensure_ascii=False, indent=2)
     report = write_report(results, files, args, out_dir)
+    with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as fh:
+        json.dump({r["name"]: {k: v for k, v in summarize(r).items() if k != "containers"}
+                   | {"version": r["version"], "errors": r["errors"]} for r in results},
+                  fh, ensure_ascii=False, indent=2)
     log(f"完成：{report}")
     sys.exit(1 if any(r["errors"] for r in results) else 0)
 

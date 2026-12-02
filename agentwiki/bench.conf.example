@@ -1,0 +1,63 @@
+# agentwiki/bench-compare.sh 的設定：RAGFlow 1.0 與 0.26（或 0.24）的解析、檢索效能比較。
+#
+# 正式機用 ./bench-compare.sh setup 自動掃描 docker 產生（含 key，權限 600，不要放進 git）。
+# 手動設定時：./bench-compare.sh init 複製一份再填。
+# 找設定檔的順序：--conf <檔> → $RAGFLOW_BENCH_CONF → /opt/AgentWiki/shared/env/ragflow-bench.conf
+#                → 腳本旁的 bench.conf（repo 裡是 agentwiki/bench.conf，已在 .gitignore）
+#
+# 留空的值會自動找，./agentwiki/bench-compare.sh check 會印出每個值實際用了什麼、從哪裡來。
+
+# ── RAGFlow 1.0（新版）────────────────────────────────────────────────
+# 1.0 的 docker/.env。repo-deploy.sh 部署時 <ragflow repo>/runtime/docker/.env 就是指向這個檔。
+# URL 的埠號、key、compose project 沒填時都從這裡讀：
+#   SVR_HTTP_PORT         → V1_URL 的埠（測試機是 19383）
+#   RAGFLOW_KB_API_KEY    → V1_KEY（setup-models.sh 建的 kb-stack 服務帳號 key）
+#   COMPOSE_PROJECT_NAME  → V1_PROJECT（docker stats 用）
+V1_ENV=/opt/AgentWiki/shared/env/ragflow.env
+V1_URL=
+V1_KEY=
+V1_PROJECT=
+# 空 = 該帳號的預設 embedding。要公平比較檢索命中率，兩版最好用同一個 embedding 服務
+V1_EMBEDDING=
+
+# ── RAGFlow 0.26（舊版，正式機；測試機是 0.24）────────────────────────────
+# 0.26 不在這個 repo 管理，key 有三種來源（V0_KEY 留空時依序找）：
+#   1) V0_KEY_FILE：一行 key 的檔案
+#   2) kb-stack 的 .env（KB_STACK_ENV）的 RAGFLOW_API_KEY ——
+#      只在它的 RAGFLOW_BASE_URL 跟 V0_URL 同埠時才用（kb-stack 還接著舊版時）
+#   3) kb-stack 已經 ragflow-migrate.sh switch 到 1.0 之後：switch 前的 .env 備份
+#      （路徑記在 AgentWiki/bak/ragflow-migrate/env-backup）
+#   都沒有：到 0.26 的 Web → 右上頭像 → API → 建一把 key，填在這裡或 V0_KEY_FILE
+# V0_URL 空 = 用 2) 或 3) 裡的 RAGFLOW_BASE_URL。
+V0_URL=
+V0_KEY=
+V0_KEY_FILE=
+# 0.26 安裝目錄的 docker/.env（選填，只用來推 compose project）
+V0_ENV=
+# 空 = 自動找：跑著 infiniflow/ragflow image、但不是 V1_PROJECT 的那個 compose project
+V0_PROJECT=
+V0_EMBEDDING=
+# 報表上的名稱
+V1_NAME=v100
+V0_NAME=v026
+
+# kb-stack 的 .env（空 = 開發機的 <AgentWiki>/kb-stack/.env；setup 會填 kb-stack 容器的 compose 目錄）
+KB_STACK_ENV=
+
+# ── 測試檔 ──────────────────────────────────────────────────────────
+# 底下兩個子目錄各放一類檔案，各自可放一份 questions.txt（每行「問題 | 預期字詞1, 字詞2」）：
+#   general/       一般文件：docx、xlsx、pptx、txt、md、html、文字型 PDF
+#   complex-pdf/   複雜 PDF：多欄版面、表格、掃描檔
+# ./agentwiki/bench-compare.sh init 會建好目錄與 questions.txt 範本
+BENCH_FILES=/opt/AgentWiki/shared/ragflow-bench/files
+# 報告：<OUT>/<時間>/。空 = AgentWiki/bak/ragflow-bench（開發機的工作區）、
+# /opt/AgentWiki/shared/ragflow-bench/reports（正式機），否則 ~/ragflow-bench
+OUT=
+
+# ── 測試參數 ────────────────────────────────────────────────────────
+CHUNK_METHOD=naive          # 兩類都用（1.0 的 general 等同 naive）
+TOP_K=5                     # 命中判斷看前幾個 chunk
+RETRIEVAL_RUNS=5            # 每題問幾次量延遲
+TIMEOUT=3600                # 每個版本每一類的解析逾時（秒）
+INTERVAL=5                  # docker stats 取樣間隔（秒）
+NO_STATS=0                  # 1 = 不記 docker stats（這台沒有 docker 權限時）

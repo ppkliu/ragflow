@@ -302,3 +302,6 @@ gomod_cache
 parity/
 # downloaded Go native deps (fetched by ragflow_deps/download_go_deps.py)
 ragflow_deps/
+
+# agentwiki/bench-compare.sh 的設定（含 API key）
+agentwiki/bench.conf

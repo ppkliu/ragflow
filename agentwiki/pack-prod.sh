@@ -41,8 +41,8 @@ STAGE="${OUT_DIR}/${BUNDLE}"
 TARBALL="${OUT_DIR}/${BUNDLE}.tar.gz"
 
 # ---- 打包前自檢：要送進內網的腳本先確定語法正確、測試通過（內網機壞了很難改）----
-SHIP_SH="gen-env.sh setup-models.sh start.sh stop.sh install.sh load-select.sh ragflow-deploy.sh"
-SHIP_PY="migrate-datasets.py timewindow.py bench.py"
+SHIP_SH="gen-env.sh setup-models.sh start.sh stop.sh install.sh load-select.sh ragflow-deploy.sh bench-compare.sh"
+SHIP_PY="migrate-datasets.py timewindow.py bench.py bench-scan.py"
 bold "==> [0/6] 自檢要出貨的腳本"
 for f in $SHIP_SH; do bash -n "$HERE/$f" || { red "語法錯誤：agentwiki/$f"; exit 1; }; done
 if command -v python3 >/dev/null 2>&1; then
@@ -57,6 +57,8 @@ if command -v python3 >/dev/null 2>&1; then
   if [ "${SKIP_TESTS:-0}" != "1" ] && [ -f "$HERE/tests/test_migrate_datasets.py" ]; then
     python3 "$HERE/tests/test_migrate_datasets.py" >/dev/null 2>&1 \
       || { red "單元測試失敗：python3 agentwiki/tests/test_migrate_datasets.py（SKIP_TESTS=1 可略過）"; exit 1; }
+    python3 "$HERE/tests/test_bench_compare.py" >/dev/null 2>&1 \
+      || { red "單元測試失敗：python3 agentwiki/tests/test_bench_compare.py（SKIP_TESTS=1 可略過）"; exit 1; }
     echo "  單元測試通過"
   fi
 else
@@ -133,10 +135,11 @@ chmod +x "$STAGE/gen-env.sh" "$STAGE/setup-models.sh" "$STAGE/start.sh" "$STAGE/
 # 一鍵安裝只對完整包有意義；更新包走 update.sh
 [ "$APP_ONLY" = "1" ] || { cp "$HERE/install.sh" "$STAGE/"; chmod +x "$STAGE/install.sh"; }
 # 目標機上的工具：舊版 dataset 搬遷（migrate-datasets 依賴同目錄的 timewindow）與效能比較
-cp "$HERE/migrate-datasets.py" "$HERE/timewindow.py" "$HERE/bench.py" "$STAGE/"
+cp "$HERE/migrate-datasets.py" "$HERE/timewindow.py" "$HERE/bench.py" \
+   "$HERE/bench-compare.sh" "$HERE/bench-scan.py" "$HERE/bench.conf.example" "$HERE/BENCH_COMPARE.md" "$STAGE/"
 # 正式機的自動部署 / 改 embedding：包外一份（dist/，跟 tar.gz 一起上傳），包內一份（部署目錄裡用）
 cp "$HERE/ragflow-deploy.sh" "$STAGE/"; chmod +x "$STAGE/ragflow-deploy.sh"
-chmod +x "$STAGE/migrate-datasets.py" "$STAGE/bench.py"
+chmod +x "$STAGE/migrate-datasets.py" "$STAGE/bench.py" "$STAGE/bench-compare.sh" "$STAGE/bench-scan.py"
 # 打包來源，目標機出問題時用來對回 commit 與 image
 {
   echo "VERSION=${VERSION}"
@@ -190,7 +193,8 @@ echo "==> 更新部署檔（被覆寫的舊檔備份到 \$BK）"
 done
 cp docker/.env.example "\$DEPLOY_DIR/docker/.env.example"
 cp agentwiki.env.example gen-env.sh setup-models.sh start.sh stop.sh BUILD_INFO \\
-   migrate-datasets.py timewindow.py bench.py ragflow-deploy.sh "\$DEPLOY_DIR/"
+   migrate-datasets.py timewindow.py bench.py bench-compare.sh bench-scan.py bench.conf.example BENCH_COMPARE.md \\
+   ragflow-deploy.sh "\$DEPLOY_DIR/"
 
 echo "==> \$ENV_FILE 的 RAGFLOW_IMAGE -> \$NEWTAG"
 set_kv "\$ENV_FILE" RAGFLOW_IMAGE "\$NEWTAG"
@@ -270,6 +274,7 @@ LOAD
 | start.sh / stop.sh | 啟動（等到 API 健康檢查通過）/ 停止（volume 保留） |
 | migrate-datasets.py / timewindow.py | 把舊版（0.24 / 0.26）的 dataset 搬到這個 1.0（重新上傳、重新解析） |
 | bench.py | 比較兩個 RAGFlow 的解析時間與資源用量 |
+| bench-compare.sh / bench-scan.py / bench.conf.example | 1.0 與舊版效能比較：\`setup\` 掃描 docker 自動設定、\`space\` 不上傳檔案比較最大的空間（說明見 BENCH_COMPARE.md） |
 | BUILD_INFO | 打包來源：版本、git commit、image id、CPU 架構、打包時間 |
 
 相依 image：
@@ -327,7 +332,8 @@ fi
 tar -czf "$TARBALL" -C "$OUT_DIR" "$BUNDLE"
 # 解開清單確認必要檔案都在（不解壓 images.tar，只看清單）
 REQUIRED="images.tar image.env BUILD_INFO agentwiki.env.example gen-env.sh setup-models.sh start.sh stop.sh
-  migrate-datasets.py timewindow.py bench.py ragflow-deploy.sh docker/docker-compose.yml docker/docker-compose-base.yml
+  migrate-datasets.py timewindow.py bench.py bench-compare.sh bench-scan.py bench.conf.example BENCH_COMPARE.md
+  ragflow-deploy.sh docker/docker-compose.yml docker/docker-compose-base.yml
   docker/.env.example docker/entrypoint.sh docker/service_conf.yaml.template"
 if [ "$APP_ONLY" = "1" ]; then REQUIRED="$REQUIRED update.sh UPDATE.md"; else REQUIRED="$REQUIRED install.sh load.sh DEPLOY.md"; fi
 LIST="$(tar -tzf "$TARBALL")"
